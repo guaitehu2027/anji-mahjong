@@ -1668,7 +1668,7 @@ var server = createServer((req, res) => {
         const result = dispatch(store, key, String(action), args ?? {});
         if (action !== "getRoom" && action !== "myRooms")
           scheduleSave();
-        res.end(JSON.stringify(result));
+        res.end(JSON.stringify({ data: result }));
       } catch (e) {
         res.end(JSON.stringify({ error: e?.message || "出错了，再试一次" }));
       }
