@@ -476,7 +476,7 @@ function computeScore(state, seat, fromGang, drawnTile) {
     lines.push({ label: `花 ×${player.flowers.length}`, points: player.flowers.length });
   }
   if (fromGang && !siCaiUnformed) {
-    lines.push(baotou ? { label: "杠爆", points: 5 } : { label: "杠开", points: 3 });
+    lines.push(baotou ? { label: "杠爆", points: 5 } : wilds === 0 ? { label: "清杠开", points: 5 } : { label: "杠开", points: 3 });
   }
   const jieHu = state.piao !== null && state.piao.seat !== seat;
   const perPayer = lines.reduce((sum, line) => sum + line.points, 0);
