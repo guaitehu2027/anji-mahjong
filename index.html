@@ -9,10 +9,79 @@
     <link rel="icon" href="data:," />
     <title>安吉麻将</title>
     
-  <link rel="stylesheet" crossorigin href="./index-live15.css"><script type="module" crossorigin src="./index-live15.js"></script></head>
+  <link rel="stylesheet" crossorigin href="./index-live16.css"><script type="module" crossorigin src="./index-live16.js"></script></head>
   <body>
     <div
       data-generated-space-root=""
     ></div>
-  </body>
+  <style>
+#gk-overlay{position:fixed;inset:0;z-index:90;display:flex;flex-direction:column;align-items:center;justify-content:center;pointer-events:none;background:radial-gradient(ellipse at center,rgba(4,32,24,.55),rgba(4,32,24,.88) 75%);opacity:0;transition:opacity .45s}
+#gk-overlay.gk-show{opacity:1}
+#gk-overlay svg{width:min(88vw,720px);height:auto;overflow:visible}
+.gk-branch{stroke-dasharray:900;stroke-dashoffset:900}
+.gk-show .gk-branch{animation:gk-grow 1.7s ease-out forwards}
+.gk-twig{stroke-dasharray:160;stroke-dashoffset:160}
+.gk-show .gk-twig{animation:gk-grow .7s ease-out forwards}
+@keyframes gk-grow{to{stroke-dashoffset:0}}
+.gk-petal{transform-origin:center;transform-box:fill-box;transform:scale(0) rotate(-50deg);opacity:0}
+.gk-show .gk-petal{animation:gk-bloom .85s cubic-bezier(.2,1.5,.4,1) forwards}
+@keyframes gk-bloom{0%{transform:scale(0) rotate(-50deg);opacity:0}60%{opacity:1}100%{transform:scale(1) rotate(0deg);opacity:1}}
+.gk-leaf{transform-origin:0 50%;transform-box:fill-box;transform:scale(0);opacity:0}
+.gk-show .gk-leaf{animation:gk-bloom .6s ease-out forwards}
+.gk-title{display:flex;gap:.12em;margin-top:-.2em;font-family:"Ma Shan Zheng","STKaiti","KaiTi","楷体",serif;font-weight:900;font-size:clamp(44px,11vw,92px);line-height:1.15}
+.gk-title span{opacity:0;transform:translateY(26px) scale(.7);background:linear-gradient(180deg,#fff3c4,#ffd94d 45%,#d9a521 75%,#9a6b00);-webkit-background-clip:text;background-clip:text;color:transparent;filter:drop-shadow(0 3px 0 rgba(90,55,0,.85)) drop-shadow(0 6px 14px rgba(0,0,0,.55))}
+.gk-show .gk-title span{animation:gk-char .7s cubic-bezier(.2,1.4,.4,1) forwards}
+@keyframes gk-char{to{opacity:1;transform:translateY(0) scale(1)}}
+@media (prefers-reduced-motion:reduce){.gk-branch,.gk-twig{stroke-dashoffset:0}.gk-petal,.gk-leaf,.gk-title span{animation:none!important;opacity:1;transform:none}}
+</style>
+<script>
+(function(){
+  var FLOWERS=[[150,118,1.0],[300,74,1.25],[455,104,1.45],[600,62,1.7]];
+  function flower(x,y,s,delay){
+    var petals="";
+    for(var i=0;i<6;i++){
+      petals+='<ellipse class="gk-petal" style="animation-delay:'+(delay+i*0.09)+'s" cx="0" cy="-17" rx="10.5" ry="19" fill="url(#gk-pg)" stroke="#e88bb0" stroke-width="1" transform="rotate('+(i*60)+')"/>';
+    }
+    return '<g transform="translate('+x+','+y+') scale('+s+')">'+petals+
+      '<circle class="gk-petal" style="animation-delay:'+(delay+0.5)+'s" r="7.5" fill="#ffd94d" stroke="#d9a521"/>'+
+      '<circle class="gk-petal" style="animation-delay:'+(delay+0.55)+'s" cx="-2.5" cy="-2" r="1.6" fill="#b97e10"/>'+
+      '<circle class="gk-petal" style="animation-delay:'+(delay+0.58)+'s" cx="2.8" cy="1.5" r="1.6" fill="#b97e10"/></g>';
+  }
+  function build(){
+    var el=document.createElement("div");
+    el.id="gk-overlay"; el.setAttribute("aria-hidden","true");
+    var leaves=[[210,96,-28],[375,88,24],[525,80,-24],[660,84,20]].map(function(L,i){
+      return '<path class="gk-leaf" style="animation-delay:'+(0.55+i*0.35)+'s" transform="translate('+L[0]+','+L[1]+') rotate('+L[2]+')" d="M0 0 Q 20 -13 42 -4 Q 22 9 0 0 Z" fill="#3fae6a" stroke="#1d6a4e"/>';
+    }).join("");
+    el.innerHTML=
+    '<svg viewBox="0 0 760 190"><defs><radialGradient id="gk-pg" cx="50%" cy="85%" r="90%">'+
+    '<stop offset="0%" stop-color="#fff0f5"/><stop offset="55%" stop-color="#ffb7d1"/><stop offset="100%" stop-color="#f2719c"/></radialGradient></defs>'+
+    '<path class="gk-branch" d="M8 150 C 160 118, 300 128, 430 96 C 550 67, 660 74, 752 40" fill="none" stroke="#5a3d1e" stroke-width="7" stroke-linecap="round"/>'+
+    '<path class="gk-branch" style="animation-delay:.15s" d="M8 150 C 160 118, 300 128, 430 96 C 550 67, 660 74, 752 40" fill="none" stroke="#7a5527" stroke-width="3" stroke-linecap="round"/>'+
+    FLOWERS.map(function(f,i){return '<path class="gk-twig" style="animation-delay:'+(0.35+i*0.38)+'s" d="M'+(f[0]-8)+' '+(f[1]+34)+' Q '+f[0]+' '+(f[1]+16)+' '+f[0]+' '+f[1]+'" fill="none" stroke="#5a3d1e" stroke-width="4" stroke-linecap="round"/>';}).join("")+
+    leaves+
+    FLOWERS.map(function(f,i){return flower(f[0],f[1],f[2],0.55+i*0.38);}).join("")+
+    '</svg><div class="gk-title">'+
+    ["杠","上","开","花"].map(function(c,i){return '<span style="animation-delay:'+(0.75+i*0.42)+'s">'+c+'</span>';}).join("")+
+    '</div>';
+    document.body.appendChild(el);
+    return el;
+  }
+  var shown=false, timer=null;
+  function check(){
+    var dlg=document.querySelector('[aria-label="本局结算"]');
+    if(!dlg){ shown=false; return; }
+    if(shown) return;
+    var t=dlg.textContent||"";
+    if(t.indexOf("杠开")<0 && t.indexOf("杠爆")<0) return;
+    shown=true;
+    var el=document.getElementById("gk-overlay")||build();
+    el.classList.remove("gk-show"); void el.offsetWidth; el.classList.add("gk-show");
+    clearTimeout(timer);
+    timer=setTimeout(function(){ el.classList.remove("gk-show"); },3600);
+  }
+  new MutationObserver(check).observe(document.documentElement,{childList:true,subtree:true});
+})();
+</script>
+</body>
 </html>
