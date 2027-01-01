@@ -1,0 +1,1693 @@
+// server.ts
+import { createServer } from "node:http";
+import { readFileSync, writeFileSync, existsSync } from "node:fs";
+import { join, extname, normalize, dirname } from "node:path";
+import { fileURLToPath } from "node:url";
+import { randomUUID } from "node:crypto";
+
+// engine.ts
+var WIND_NAMES = ["东", "南", "西", "北"];
+var WINDS = ["E", "S", "W", "N"];
+var DRAGONS = ["Z", "F", "B"];
+var SUITS = ["w", "d", "b"];
+var BOT_NAMES = ["电脑·阿竹", "电脑·小茶", "电脑·老梅"];
+var TILE_NAMES = {
+  E: "东风",
+  S: "南风",
+  W: "西风",
+  N: "北风",
+  Z: "红中",
+  F: "发财",
+  B: "白板",
+  h1: "春",
+  h2: "夏",
+  h3: "秋",
+  h4: "冬",
+  h5: "梅",
+  h6: "兰",
+  h7: "竹",
+  h8: "菊"
+};
+var NUM_NAMES = ["", "一", "二", "三", "四", "五", "六", "七", "八", "九"];
+var SUIT_NAMES = { w: "万", d: "筒", b: "条" };
+function tileName(tile) {
+  const named = TILE_NAMES[tile];
+  if (named)
+    return named;
+  const suit = tile[0] ?? "";
+  const rank = Number(tile[1] ?? 0);
+  return `${NUM_NAMES[rank] ?? ""}${SUIT_NAMES[suit] ?? ""}`;
+}
+function isSuit(tile) {
+  return SUITS.includes(tile[0] ?? "");
+}
+function rankOf(tile) {
+  return Number(tile[1] ?? 0);
+}
+var SORT_ORDER = (tile) => {
+  const suitIdx = SUITS.indexOf(tile[0] ?? "");
+  if (suitIdx >= 0)
+    return suitIdx * 10 + rankOf(tile);
+  const windIdx = WINDS.indexOf(tile);
+  if (windIdx >= 0)
+    return 100 + windIdx;
+  const dragonIdx = DRAGONS.indexOf(tile);
+  if (dragonIdx >= 0)
+    return 110 + dragonIdx;
+  return 120 + Number(tile[1] ?? 0);
+};
+function sortHand(hand) {
+  return [...hand].sort((a, b) => SORT_ORDER(a) - SORT_ORDER(b));
+}
+function buildWall() {
+  const wall = [];
+  for (const suit of SUITS) {
+    for (let rank = 1;rank <= 9; rank++) {
+      for (let i = 0;i < 4; i++)
+        wall.push(`${suit}${rank}`);
+    }
+  }
+  for (const wind of WINDS)
+    for (let i = 0;i < 4; i++)
+      wall.push(wind);
+  for (const dragon of DRAGONS)
+    for (let i = 0;i < 4; i++)
+      wall.push(dragon);
+  for (let i = 1;i <= 8; i++)
+    wall.push(`h${i}`);
+  for (let i = wall.length - 1;i > 0; i--) {
+    const j = Math.floor(Math.random() * (i + 1));
+    const tmp = wall[i];
+    wall[i] = wall[j];
+    wall[j] = tmp;
+  }
+  return wall;
+}
+function nextInSequence(tile) {
+  if (isSuit(tile))
+    return `${tile[0]}${rankOf(tile) % 9 + 1}`;
+  const windIdx = WINDS.indexOf(tile);
+  if (windIdx >= 0)
+    return WINDS[(windIdx + 1) % 4];
+  return "E";
+}
+function isFlowerTile(state, tile) {
+  if (tile.startsWith("h"))
+    return true;
+  if (DRAGONS.includes(tile))
+    return true;
+  return state.flowerType !== null && tile === state.flowerType;
+}
+function shortName(name) {
+  return name.replace(/^电脑·/, "");
+}
+function log(state, message, event) {
+  state.log.push(message);
+  if (state.log.length > 40)
+    state.log.splice(0, state.log.length - 40);
+  if (event) {
+    state.events ??= [];
+    state.eventSeq ??= 0;
+    state.eventSeq += 1;
+    state.events.push({
+      seq: state.eventSeq,
+      kind: event.kind,
+      seat: event.seat,
+      tile: event.tile ?? null,
+      action: event.action,
+      text: event.text,
+      dice: event.dice,
+      doubleSeat: event.doubleSeat ?? null
+    });
+    if (state.events.length > 260) {
+      state.events.splice(0, state.events.length - 260);
+    }
+  }
+}
+function playerAt(state, seat) {
+  const player = state.players[seat];
+  if (!player)
+    throw new Error("座位不存在");
+  return player;
+}
+function newRoom(code, hostKey, hostName) {
+  return {
+    phase: "lobby",
+    code,
+    hostKey,
+    players: [makePlayer(hostKey, hostName, false)],
+    round: 0,
+    dealerSeat: 0,
+    wall: [],
+    indicator: null,
+    caishen: null,
+    flowerType: null,
+    awaiting: null,
+    turnSeat: 0,
+    lastDiscard: null,
+    piao: null,
+    result: null,
+    log: [`${hostName} 创建了房间`],
+    rollCounter: 0,
+    events: [],
+    eventSeq: 0,
+    discardHistory: [],
+    opening: [],
+    genQuan: null
+  };
+}
+function makePlayer(key, name, isBot) {
+  return {
+    key,
+    name,
+    isBot,
+    auto: false,
+    seat: null,
+    score: 0,
+    hand: [],
+    melds: [],
+    flowers: [],
+    discards: [],
+    dice: null,
+    rollSeq: null
+  };
+}
+function splitWilds(hand, caishen) {
+  const counts = new Map;
+  let wilds = 0;
+  for (const tile of hand) {
+    if (tile === caishen)
+      wilds++;
+    else
+      counts.set(tile, (counts.get(tile) ?? 0) + 1);
+  }
+  return { counts, wilds };
+}
+function canFormSets(counts, wilds, sets) {
+  if (sets === 0) {
+    if (wilds !== 0)
+      return false;
+    for (const count of counts.values())
+      if (count > 0)
+        return false;
+    return true;
+  }
+  let first = null;
+  for (const [tile, count] of counts) {
+    if (count > 0) {
+      first = tile;
+      break;
+    }
+  }
+  if (first === null)
+    return wilds === sets * 3;
+  const firstCount = counts.get(first) ?? 0;
+  const useReal = Math.min(3, firstCount);
+  const needWild = 3 - useReal;
+  if (wilds >= needWild) {
+    counts.set(first, firstCount - useReal);
+    const ok = canFormSets(counts, wilds - needWild, sets - 1);
+    counts.set(first, firstCount);
+    if (ok)
+      return true;
+  }
+  if (isSuit(first)) {
+    const suit = first[0];
+    const rank = rankOf(first);
+    for (let start = rank - 2;start <= rank; start++) {
+      if (start < 1 || start > 7)
+        continue;
+      const tiles = [`${suit}${start}`, `${suit}${start + 1}`, `${suit}${start + 2}`];
+      const taken = [];
+      let wildNeeded = 0;
+      for (const tile of tiles) {
+        if ((counts.get(tile) ?? 0) > 0)
+          taken.push(tile);
+        else
+          wildNeeded++;
+      }
+      if (wildNeeded > wilds || !taken.includes(first))
+        continue;
+      for (const tile of taken)
+        counts.set(tile, (counts.get(tile) ?? 0) - 1);
+      const ok = canFormSets(counts, wilds - wildNeeded, sets - 1);
+      for (const tile of taken)
+        counts.set(tile, (counts.get(tile) ?? 0) + 1);
+      if (ok)
+        return true;
+    }
+  }
+  return false;
+}
+function isSevenPairs(hand, caishen) {
+  if (hand.length !== 14)
+    return false;
+  const { counts, wilds } = splitWilds(hand, caishen);
+  let pairs = 0;
+  let singles = 0;
+  for (const count of counts.values()) {
+    pairs += Math.floor(count / 2);
+    if (count % 2 === 1)
+      singles++;
+  }
+  if (wilds < singles)
+    return false;
+  return pairs + singles + (wilds - singles) / 2 === 7;
+}
+function isShisanLan(hand, caishen) {
+  if (hand.length !== 14 || !hand.includes(caishen))
+    return false;
+  const rest = [...hand];
+  rest.splice(rest.indexOf(caishen), 1);
+  for (const wind of WINDS) {
+    if (rest.filter((t) => t === wind).length !== 1)
+      return false;
+  }
+  for (const suit of SUITS) {
+    const ranks = rest.filter((t) => t[0] === suit).map(rankOf).sort((a, b) => a - b);
+    if (ranks.length !== 3)
+      return false;
+    const [a = 0, b = 0, c = 0] = ranks;
+    if (b - a < 3 || c - b < 3)
+      return false;
+  }
+  return true;
+}
+var canHuCache = new Map;
+function canHu(hand, meldCount, caishen) {
+  if (hand.length !== 14 - 3 * meldCount)
+    return false;
+  const cacheKey = `${meldCount}|${caishen}|${[...hand].sort().join(",")}`;
+  const cached = canHuCache.get(cacheKey);
+  if (cached !== undefined)
+    return cached;
+  const result = canHuUncached(hand, meldCount, caishen);
+  if (canHuCache.size > 20000)
+    canHuCache.clear();
+  canHuCache.set(cacheKey, result);
+  return result;
+}
+function canHuUncached(hand, meldCount, caishen) {
+  if (meldCount === 0 && (isSevenPairs(hand, caishen) || isShisanLan(hand, caishen))) {
+    return true;
+  }
+  const { counts, wilds } = splitWilds(hand, caishen);
+  const sets = 4 - meldCount;
+  if (wilds >= 2 && canFormSets(new Map(counts), wilds - 2, sets))
+    return true;
+  for (const [tile, count] of counts) {
+    if (count >= 2) {
+      const next = new Map(counts);
+      next.set(tile, count - 2);
+      if (canFormSets(next, wilds, sets))
+        return true;
+    }
+    if (count >= 1 && wilds >= 1) {
+      const next = new Map(counts);
+      next.set(tile, count - 1);
+      if (canFormSets(next, wilds - 1, sets))
+        return true;
+    }
+  }
+  return false;
+}
+var PLAYABLE_TYPES = [
+  ...SUITS.flatMap((suit) => [1, 2, 3, 4, 5, 6, 7, 8, 9].map((r) => `${suit}${r}`)),
+  ...WINDS
+];
+function isBaotou(waitingHand, meldCount, caishen, flowerType) {
+  if (waitingHand.length !== 13 - 3 * meldCount)
+    return false;
+  return PLAYABLE_TYPES.filter((t) => t !== flowerType).every((t) => canHu([...waitingHand, t], meldCount, caishen));
+}
+function isBaotouHand(hand, meldCount, caishen, flowerType, drawnTile) {
+  if (drawnTile !== null) {
+    const waiting = [...hand];
+    const idx = waiting.indexOf(drawnTile);
+    if (idx < 0)
+      return false;
+    waiting.splice(idx, 1);
+    return isBaotou(waiting, meldCount, caishen, flowerType);
+  }
+  for (const tile of new Set(hand)) {
+    const waiting = [...hand];
+    waiting.splice(waiting.indexOf(tile), 1);
+    if (isBaotou(waiting, meldCount, caishen, flowerType))
+      return true;
+  }
+  return false;
+}
+function isDaDiao(hand, meldCount) {
+  return meldCount === 4 && hand.length === 2 && hand[0] === hand[1];
+}
+function isQingYiSe(hand, melds, caishen) {
+  const nonWildTiles = [
+    ...hand.filter((t) => t !== caishen),
+    ...melds.flatMap((m) => m.tiles)
+  ];
+  if (nonWildTiles.length === 0)
+    return false;
+  const suitsPresent = new Set(nonWildTiles.map((t) => t[0]));
+  return suitsPresent.size === 1 && SUITS.includes([...suitsPresent][0] ?? "");
+}
+function canHuNow(hand, melds, caishen, flowerType, drawnTile, fromGang = false) {
+  if (!canHu(hand, melds.length, caishen))
+    return false;
+  const wilds = hand.filter((t) => t === caishen).length;
+  if (wilds >= 3) {
+    return fromGang && isBaotouHand(hand, melds.length, caishen, flowerType, drawnTile);
+  }
+  if (fromGang)
+    return true;
+  if (!hand.includes(caishen))
+    return true;
+  if (melds.length === 0 && isShisanLan(hand, caishen))
+    return true;
+  if (isQingYiSe(hand, melds, caishen))
+    return true;
+  return isBaotouHand(hand, melds.length, caishen, flowerType, drawnTile);
+}
+function mustDiscardBeforeHu(state, seat) {
+  const awaiting = state.awaiting;
+  if (!awaiting || awaiting.kind !== "discard" || awaiting.seat !== seat) {
+    return false;
+  }
+  if (awaiting.drawnTile !== null)
+    return false;
+  return awaiting.afterClaim === true || playerAt(state, seat).melds.length > 0;
+}
+function waitingTiles(hand, melds, caishen, flowerType) {
+  if (hand.length !== 13 - 3 * melds.length)
+    return [];
+  return PLAYABLE_TYPES.filter((t) => t !== flowerType && canHuNow([...hand, t], melds, caishen, flowerType, t));
+}
+function computeScore(state, seat, fromGang, drawnTile) {
+  const player = playerAt(state, seat);
+  const caishen = state.caishen;
+  const hand = player.hand;
+  const meldCount = player.melds.length;
+  const lines = [];
+  if (state.piao && state.piao.seat === seat) {
+    lines.push({
+      label: state.piao.count > 1 ? `飘 ×${state.piao.count}` : "飘",
+      points: 10 * state.piao.count
+    });
+    if (player.flowers.length > 0) {
+      lines.push({
+        label: `花 ×${player.flowers.length}`,
+        points: player.flowers.length
+      });
+    }
+    const perPayer = lines.reduce((sum, line) => sum + line.points, 0);
+    return { breakdown: lines, perPayer, jieHu: false };
+  }
+  const baotou = isBaotouHand(hand, meldCount, caishen, state.flowerType, drawnTile);
+  const typeLines = [];
+  if (meldCount === 0 && isSevenPairs(hand, caishen) && !hand.includes(caishen)) {
+    typeLines.push({ label: "清七对", points: 10 });
+  }
+  if (isQingYiSe(hand, player.melds, caishen)) {
+    typeLines.push({ label: "清一色", points: 20 });
+  }
+  if (isDaDiao(hand, meldCount))
+    typeLines.push({ label: "大吊", points: 20 });
+  if (player.flowers.length === 0 && !hand.includes(caishen)) {
+    typeLines.push({ label: "无花无财", points: 20 });
+  }
+  if (meldCount === 0 && isShisanLan(hand, caishen)) {
+    typeLines.push({ label: "十三烂", points: 20 });
+  }
+  if (typeLines.length > 0) {
+    lines.push(...typeLines);
+  } else if (meldCount === 0 && isSevenPairs(hand, caishen)) {
+    lines.push({ label: baotou ? "爆头（七对）" : "七对", points: 2 });
+  } else {
+    lines.push({ label: baotou ? "爆头" : "平胡", points: 2 });
+  }
+  if (player.flowers.length > 0) {
+    lines.push({ label: `花 ×${player.flowers.length}`, points: player.flowers.length });
+  }
+  if (fromGang) {
+    lines.push(baotou ? { label: "杠爆", points: 5 } : { label: "杠开", points: 3 });
+  }
+  const jieHu = state.piao !== null && state.piao.seat !== seat;
+  const perPayer = lines.reduce((sum, line) => sum + line.points, 0);
+  return { breakdown: lines, perPayer, jieHu };
+}
+function startRound(state) {
+  state.phase = "playing";
+  state.result = null;
+  state.piao = null;
+  state.genQuan = {
+    alive: true,
+    tile: null,
+    nextSeat: state.dealerSeat,
+    circles: 0
+  };
+  state.lastDiscard = null;
+  state.discardHistory = [];
+  state.wall = buildWall();
+  const indicator = state.wall.pop();
+  state.indicator = indicator;
+  state.caishen = nextInSequence(indicator);
+  state.flowerType = isSuit(indicator) || WINDS.includes(indicator) ? indicator : null;
+  for (const player of state.players) {
+    player.hand = [];
+    player.melds = [];
+    player.flowers = [];
+    player.discards = [];
+    player.openingDone = false;
+  }
+  for (let seat = 0;seat < 4; seat++) {
+    const count = seat === state.dealerSeat ? 14 : 13;
+    for (let i = 0;i < count; i++) {
+      playerAt(state, seat).hand.push(state.wall.shift());
+    }
+    playerAt(state, seat).hand = sortHand(playerAt(state, seat).hand);
+  }
+  state.opening = [];
+  for (let offset = 0;offset < 4; offset++) {
+    const seat = (state.dealerSeat + offset) % 4;
+    state.opening.push({
+      seat,
+      initialHand: [...playerAt(state, seat).hand],
+      batches: [],
+      done: false
+    });
+  }
+  state.turnSeat = state.dealerSeat;
+  log(state, `第 ${state.round} 局开始，翻出${tileName(indicator)}，${tileName(state.caishen)}是财神，${playerAt(state, state.dealerSeat).name}坐庄`, {
+    kind: "round",
+    seat: null,
+    tile: state.caishen,
+    text: `第${state.round}局，财神是${tileName(state.caishen)}`
+  });
+  const opening = processOpening(state, state.dealerSeat);
+  if (!opening.ok)
+    return;
+  state.awaiting = {
+    kind: "discard",
+    seat: state.dealerSeat,
+    drawnTile: null,
+    fromGang: opening.replaced
+  };
+}
+function processOpening(state, seat) {
+  const player = playerAt(state, seat);
+  if (player.openingDone !== false)
+    return { ok: true, replaced: false };
+  const record = (state.opening ?? []).find((r) => r.seat === seat);
+  let replaced = false;
+  for (;; ) {
+    const flowers = player.hand.filter((t) => isFlowerTile(state, t));
+    if (flowers.length === 0)
+      break;
+    replaced = true;
+    player.hand = player.hand.filter((t) => !isFlowerTile(state, t));
+    const replacements = [];
+    for (const flower of flowers) {
+      player.flowers.push(flower);
+      logFlower(state, seat, flower, true);
+      if (state.wall.length === 0) {
+        endLiuJu(state);
+        return { ok: false, replaced };
+      }
+      const replacement = state.wall.pop();
+      replacements.push(replacement);
+      player.hand.push(replacement);
+    }
+    record?.batches.push({ flowers, replacements });
+  }
+  player.hand = sortHand(player.hand);
+  player.openingDone = true;
+  if (record)
+    record.done = true;
+  return { ok: true, replaced };
+}
+function endLiuJu(state) {
+  state.phase = "roundEnd";
+  state.awaiting = null;
+  state.result = {
+    liuJu: true,
+    winnerSeat: null,
+    jieHu: false,
+    breakdown: [],
+    perPayer: 0,
+    winningHand: []
+  };
+  log(state, "牌摸完了，流局，庄家不变", {
+    kind: "liuju",
+    seat: null,
+    text: "流局，庄家不变"
+  });
+}
+function doHu(state, seat, fromGang, drawnTile) {
+  const player = playerAt(state, seat);
+  const { breakdown, perPayer, jieHu } = computeScore(state, seat, fromGang, drawnTile);
+  for (let s = 0;s < 4; s++) {
+    if (s === seat)
+      playerAt(state, s).score += perPayer * 3;
+    else
+      playerAt(state, s).score -= perPayer;
+  }
+  state.phase = "roundEnd";
+  state.awaiting = null;
+  state.result = {
+    liuJu: false,
+    winnerSeat: seat,
+    jieHu,
+    breakdown,
+    perPayer,
+    winningHand: sortHand(player.hand)
+  };
+  const detail = breakdown.map((l) => `${l.label} ${l.points}`).join(" + ");
+  log(state, `${player.name}${jieHu ? "截胡" : "自摸胡牌"}！${detail}，每家给 ${perPayer} 分`, {
+    kind: "hu",
+    seat,
+    action: jieHu ? "jiehu" : "zimohu",
+    text: `${shortName(player.name)}${jieHu ? "截胡" : "自摸胡牌"}，每家给${perPayer}分`
+  });
+}
+function logFlower(state, seat, tile, opening = false) {
+  const player = playerAt(state, seat);
+  log(state, opening ? `${player.name}把${tileName(tile)}拿出来放到边上，喊杠补摸` : `${player.name}摸到${tileName(tile)}，喊杠补摸`, {
+    kind: "flower",
+    seat,
+    tile,
+    action: "flower",
+    text: opening ? `${shortName(player.name)}补花，${tileName(tile)}，杠` : `${shortName(player.name)}摸到${tileName(tile)}，杠`
+  });
+}
+function drawFor(state, seat, fromGang) {
+  if (!processOpening(state, seat).ok)
+    return;
+  const player = playerAt(state, seat);
+  let replacement = fromGang;
+  let gangDraw = fromGang;
+  for (;; ) {
+    if (state.wall.length === 0) {
+      endLiuJu(state);
+      return;
+    }
+    const tile = replacement ? state.wall.pop() : state.wall.shift();
+    if (isFlowerTile(state, tile)) {
+      player.flowers.push(tile);
+      logFlower(state, seat, tile);
+      replacement = true;
+      gangDraw = true;
+      continue;
+    }
+    player.hand = sortHand([...player.hand, tile]);
+    state.turnSeat = seat;
+    state.awaiting = {
+      kind: "discard",
+      seat,
+      drawnTile: tile,
+      fromGang: gangDraw
+    };
+    return;
+  }
+}
+function claimOptionsFor(state, discardSeat, tile) {
+  if (tile === state.caishen)
+    return [];
+  if (tile === state.flowerType)
+    return [];
+  const options = [];
+  const eligible = state.piao ? [state.piao.seat] : [0, 1, 2, 3].filter((s) => s !== discardSeat);
+  for (const seat of eligible) {
+    if (seat === discardSeat)
+      continue;
+    const player = playerAt(state, seat);
+    const copies = player.hand.filter((t) => t === tile).length;
+    const canPeng = copies >= 2;
+    const canGang = !state.piao && copies >= 3;
+    const chiCombos = [];
+    const isShangjiaDiscard = seat === (discardSeat + 1) % 4;
+    if (isShangjiaDiscard && isSuit(tile)) {
+      const suit = tile[0];
+      const rank = rankOf(tile);
+      for (const start of [rank - 2, rank - 1, rank]) {
+        if (start < 1 || start > 7)
+          continue;
+        const needed = [start, start + 1, start + 2].filter((r) => r !== rank).map((r) => `${suit}${r}`);
+        const [a, b] = needed;
+        if (a === state.caishen || b === state.caishen)
+          continue;
+        if (a === state.flowerType || b === state.flowerType)
+          continue;
+        if (player.hand.includes(a) && player.hand.includes(b)) {
+          chiCombos.push([a, b]);
+        }
+      }
+    }
+    if (canPeng || canGang || chiCombos.length > 0) {
+      options.push({ seat, canPeng, canGang, chiCombos });
+    }
+  }
+  return options;
+}
+function ensureGenQuan(state) {
+  if (state.genQuan !== undefined)
+    return;
+  state.genQuan = state.phase === "playing" && (state.discardHistory ?? []).length === 0 ? { alive: true, tile: null, nextSeat: state.dealerSeat, circles: 0 } : null;
+}
+function settleGenQuan(state, chainTile, doubleSeat) {
+  const dealerSeat = state.dealerSeat;
+  const dealer = playerAt(state, dealerSeat);
+  const dice = [
+    1 + Math.floor(Math.random() * 6),
+    1 + Math.floor(Math.random() * 6)
+  ];
+  const sum = dice[0] + dice[1];
+  let total = 0;
+  for (let seat = 0;seat < 4; seat++) {
+    if (seat === dealerSeat)
+      continue;
+    const pay = seat === doubleSeat ? sum * 2 : sum;
+    playerAt(state, seat).score += pay;
+    total += pay;
+  }
+  dealer.score -= total;
+  const diceText = `${dice[0]}+${dice[1]}=${sum}点`;
+  const payText = doubleSeat !== null ? `给${shortName(playerAt(state, doubleSeat).name)} ${sum * 2} 分（财神顶替翻倍），给下家、对家各 ${sum} 分，庄家扣 ${total} 分` : `给其他三家各 ${sum} 分，庄家扣 ${total} 分`;
+  log(state, `跟圈成功！四家都打了${tileName(chainTile)}${doubleSeat !== null ? "（上家用财神顶替）" : ""}，庄家${dealer.name}摇出 ${diceText}，${payText}`, {
+    kind: "genquan",
+    seat: dealerSeat,
+    tile: chainTile,
+    action: "genquan",
+    dice,
+    doubleSeat,
+    text: `跟圈成功！庄家摇出${diceText}，${payText}`
+  });
+}
+function trackGenQuan(state, seat, tile) {
+  const genQuan = state.genQuan;
+  if (!genQuan || !genQuan.alive)
+    return;
+  const breakChain = () => {
+    genQuan.alive = false;
+    genQuan.tile = null;
+  };
+  if (seat !== genQuan.nextSeat) {
+    breakChain();
+    return;
+  }
+  if (genQuan.tile === null) {
+    genQuan.tile = tile;
+    genQuan.nextSeat = (seat + 1) % 4;
+    return;
+  }
+  const shangjiaSeat = (state.dealerSeat + 3) % 4;
+  const substitute = seat === shangjiaSeat && tile === state.caishen && genQuan.tile !== state.caishen;
+  if (tile !== genQuan.tile && !substitute) {
+    breakChain();
+    return;
+  }
+  if (seat !== shangjiaSeat) {
+    genQuan.nextSeat = (seat + 1) % 4;
+    return;
+  }
+  const chainTile = genQuan.tile;
+  genQuan.tile = null;
+  genQuan.nextSeat = state.dealerSeat;
+  genQuan.circles += 1;
+  settleGenQuan(state, chainTile, substitute ? seat : null);
+}
+function genQuanFollowTile(state, seat) {
+  const genQuan = state.genQuan;
+  if (!genQuan || !genQuan.alive || genQuan.tile === null)
+    return null;
+  if (genQuan.nextSeat !== seat)
+    return null;
+  const player = playerAt(state, seat);
+  const caishen = state.caishen;
+  const shangjiaSeat = (state.dealerSeat + 3) % 4;
+  if (seat === shangjiaSeat && genQuan.tile !== caishen && player.hand.includes(caishen)) {
+    if (!player.hand.includes(genQuan.tile))
+      return caishen;
+    const rest = [...player.hand];
+    rest.splice(rest.indexOf(caishen), 1);
+    if (isBaotou(rest, player.melds.length, caishen, state.flowerType)) {
+      return caishen;
+    }
+  }
+  return player.hand.includes(genQuan.tile) ? genQuan.tile : null;
+}
+function doDiscard(state, seat, tile) {
+  const awaiting = state.awaiting;
+  if (!awaiting || awaiting.kind !== "discard" || awaiting.seat !== seat) {
+    throw new Error("还没轮到你出牌");
+  }
+  const player = playerAt(state, seat);
+  const idx = player.hand.indexOf(tile);
+  if (idx < 0)
+    throw new Error("手里没有这张牌");
+  const moDa = state.piao !== null && state.piao.seat !== seat;
+  if (moDa && tile !== awaiting.drawnTile) {
+    throw new Error("飘中只能摸打：打出刚摸到的牌");
+  }
+  ensureGenQuan(state);
+  player.hand.splice(idx, 1);
+  player.discards.push(tile);
+  state.lastDiscard = { seat, tile };
+  state.discardHistory ??= [];
+  state.discardHistory.push({ seat, tile, claimedBy: null });
+  const voluntaryCaishen = tile === state.caishen && !moDa;
+  if (voluntaryCaishen) {
+    const count = state.piao && state.piao.seat === seat ? state.piao.count + 1 : 1;
+    state.piao = { seat, count };
+    log(state, `${player.name}打出财神${count > 1 ? `，飘 ×${count}` : "，飘"}！其他人只能摸打`, {
+      kind: "piao",
+      seat,
+      tile,
+      action: "piao",
+      text: `${shortName(player.name)}打出财神，飘${count > 1 ? `，第${count}飘` : ""}`
+    });
+    trackGenQuan(state, seat, tile);
+    drawFor(state, (seat + 1) % 4, false);
+    return;
+  }
+  if (state.piao && state.piao.seat === seat && tile !== state.caishen) {
+    state.piao = null;
+    log(state, `${player.name}摸牌没胡，飘失效，恢复正常打`, {
+      kind: "piao",
+      seat,
+      action: "piaoshixiao",
+      text: `${shortName(player.name)}飘失效`
+    });
+  }
+  log(state, `${player.name}打出${tileName(tile)}`, {
+    kind: "discard",
+    seat,
+    tile,
+    action: "dachu",
+    text: `${shortName(player.name)}打出${tileName(tile)}`
+  });
+  trackGenQuan(state, seat, tile);
+  const options = state.piao && state.piao.seat === seat ? [] : claimOptionsFor(state, seat, tile);
+  if (options.length === 0) {
+    drawFor(state, (seat + 1) % 4, false);
+  } else {
+    state.awaiting = {
+      kind: "claim",
+      discardSeat: seat,
+      tile,
+      options,
+      responses: {}
+    };
+  }
+}
+function applyClaim(state, discardSeat, tile, seat, response) {
+  const discarder = playerAt(state, discardSeat);
+  const claimant = playerAt(state, seat);
+  const discardIdx = discarder.discards.lastIndexOf(tile);
+  if (discardIdx >= 0)
+    discarder.discards.splice(discardIdx, 1);
+  state.lastDiscard = null;
+  const history = state.discardHistory ?? [];
+  for (let i = history.length - 1;i >= 0; i--) {
+    const record = history[i];
+    if (record && record.seat === discardSeat && record.tile === tile && record.claimedBy === null) {
+      record.claimedBy = seat;
+      break;
+    }
+  }
+  const takeFromHand = (t) => {
+    const i = claimant.hand.indexOf(t);
+    if (i >= 0)
+      claimant.hand.splice(i, 1);
+  };
+  if (response.claim === "chi" && response.chiTiles) {
+    const [a, b] = response.chiTiles;
+    takeFromHand(a);
+    takeFromHand(b);
+    claimant.melds.push({
+      type: "chi",
+      tiles: sortHand([a, b, tile]),
+      fromSeat: discardSeat
+    });
+    log(state, `${claimant.name}吃${tileName(tile)}`, {
+      kind: "claim",
+      seat,
+      tile,
+      action: "chi",
+      text: `${shortName(claimant.name)}吃${tileName(tile)}`
+    });
+    if (!processOpening(state, seat).ok)
+      return;
+    state.turnSeat = seat;
+    state.awaiting = {
+      kind: "discard",
+      seat,
+      drawnTile: null,
+      fromGang: false,
+      afterClaim: true
+    };
+  } else if (response.claim === "peng") {
+    takeFromHand(tile);
+    takeFromHand(tile);
+    claimant.melds.push({
+      type: "peng",
+      tiles: [tile, tile, tile],
+      fromSeat: discardSeat
+    });
+    log(state, `${claimant.name}碰${tileName(tile)}`, {
+      kind: "claim",
+      seat,
+      tile,
+      action: "peng",
+      text: `${shortName(claimant.name)}碰${tileName(tile)}`
+    });
+    if (!processOpening(state, seat).ok)
+      return;
+    state.turnSeat = seat;
+    state.awaiting = {
+      kind: "discard",
+      seat,
+      drawnTile: null,
+      fromGang: false,
+      afterClaim: true
+    };
+  } else if (response.claim === "gang") {
+    takeFromHand(tile);
+    takeFromHand(tile);
+    takeFromHand(tile);
+    claimant.melds.push({
+      type: "gang",
+      tiles: [tile, tile, tile, tile],
+      fromSeat: discardSeat
+    });
+    log(state, `${claimant.name}杠${tileName(tile)}`, {
+      kind: "claim",
+      seat,
+      tile,
+      action: "gang",
+      text: `${shortName(claimant.name)}杠${tileName(tile)}`
+    });
+    drawFor(state, seat, true);
+  }
+}
+function resolveClaims(state) {
+  const awaiting = state.awaiting;
+  if (!awaiting || awaiting.kind !== "claim")
+    return;
+  const { discardSeat, tile, options, responses } = awaiting;
+  const chosen = (claim) => options.find((o) => responses[String(o.seat)]?.claim === claim);
+  const gang = chosen("gang");
+  const peng = chosen("peng");
+  const chi = chosen("chi");
+  const winner = gang ?? peng ?? chi;
+  if (winner) {
+    applyClaim(state, discardSeat, tile, winner.seat, responses[String(winner.seat)]);
+  } else {
+    drawFor(state, (discardSeat + 1) % 4, false);
+  }
+}
+function respondClaim(state, seat, response) {
+  const awaiting = state.awaiting;
+  if (!awaiting || awaiting.kind !== "claim")
+    throw new Error("现在没有可吃碰杠的牌");
+  const option = awaiting.options.find((o) => o.seat === seat);
+  if (!option)
+    throw new Error("这张牌你不能吃碰杠");
+  if (response.claim === "peng" && !option.canPeng)
+    throw new Error("不能碰这张牌");
+  if (response.claim === "gang" && !option.canGang)
+    throw new Error("不能杠这张牌");
+  if (response.claim === "chi") {
+    const combo = option.chiCombos.find(([a, b]) => response.chiTiles && (a === response.chiTiles[0] && b === response.chiTiles[1] || a === response.chiTiles[1] && b === response.chiTiles[0]));
+    if (!combo)
+      throw new Error("不能这样吃");
+    response = { claim: "chi", chiTiles: combo };
+  }
+  awaiting.responses[String(seat)] = response;
+}
+function selfGangOptions(state, seat) {
+  const player = playerAt(state, seat);
+  const options = [];
+  const counts = new Map;
+  for (const tile of player.hand)
+    counts.set(tile, (counts.get(tile) ?? 0) + 1);
+  for (const [tile, count] of counts) {
+    if (count === 4 && tile !== state.caishen) {
+      options.push({ tile, kind: "angang" });
+    }
+  }
+  for (const meld of player.melds) {
+    if (meld.type === "peng") {
+      const tile = meld.tiles[0];
+      if (player.hand.includes(tile))
+        options.push({ tile, kind: "bugang" });
+    }
+  }
+  return options;
+}
+function doSelfGang(state, seat, tile) {
+  const awaiting = state.awaiting;
+  if (!awaiting || awaiting.kind !== "discard" || awaiting.seat !== seat) {
+    throw new Error("还没轮到你");
+  }
+  if (state.piao && state.piao.seat !== seat) {
+    throw new Error("飘中只能摸打，不能杠");
+  }
+  const player = playerAt(state, seat);
+  const option = selfGangOptions(state, seat).find((o) => o.tile === tile);
+  if (!option)
+    throw new Error("这张牌不能杠");
+  if (option.kind === "angang") {
+    player.hand = player.hand.filter((t) => t !== tile);
+    player.melds.push({ type: "angang", tiles: [tile, tile, tile, tile], fromSeat: null });
+    log(state, `${player.name}暗杠`, {
+      kind: "gang",
+      seat,
+      action: "angang",
+      text: `${shortName(player.name)}暗杠`
+    });
+  } else {
+    const idx = player.hand.indexOf(tile);
+    player.hand.splice(idx, 1);
+    const meld = player.melds.find((m) => m.type === "peng" && m.tiles[0] === tile);
+    if (meld) {
+      meld.type = "gang";
+      meld.tiles.push(tile);
+    }
+    log(state, `${player.name}补杠${tileName(tile)}`, {
+      kind: "gang",
+      seat,
+      tile,
+      action: "bugang",
+      text: `${shortName(player.name)}补杠${tileName(tile)}`
+    });
+  }
+  drawFor(state, seat, true);
+}
+function doSelfHu(state, seat) {
+  const awaiting = state.awaiting;
+  if (!awaiting || awaiting.kind !== "discard" || awaiting.seat !== seat) {
+    throw new Error("还没轮到你");
+  }
+  const player = playerAt(state, seat);
+  const caishen = state.caishen;
+  if (mustDiscardBeforeHu(state, seat)) {
+    throw new Error("吃碰后不能直接胡，先打一张出去，等自摸才能胡");
+  }
+  if (!canHu(player.hand, player.melds.length, caishen)) {
+    throw new Error("这手牌还不能胡");
+  }
+  if (!canHuNow(player.hand, player.melds, caishen, state.flowerType, awaiting.drawnTile, awaiting.fromGang)) {
+    if (player.hand.filter((t) => t === caishen).length >= 3) {
+      throw new Error("手里有三个财神，必须先飘掉一张，或者杠爆才能胡");
+    }
+    throw new Error("手里有财神，必须爆头才能胡（十三烂、清一色、杠开、补花杠开除外）");
+  }
+  doHu(state, seat, awaiting.fromGang, awaiting.drawnTile);
+}
+function addBot(state) {
+  if (state.phase !== "lobby")
+    throw new Error("游戏已经开始了，不能再加电脑");
+  if (state.players.length >= 4)
+    throw new Error("四个座位都满了");
+  const usedNames = new Set(state.players.map((player) => player.name));
+  const name = BOT_NAMES.find((botName) => !usedNames.has(botName));
+  if (!name)
+    throw new Error("电脑座位已经加满了");
+  state.players.push(makePlayer(null, name, true));
+  log(state, `房主加了${name}补位`);
+  return name;
+}
+function removeBot(state, name) {
+  if (state.phase !== "lobby")
+    throw new Error("游戏已经开始了，不能移走电脑");
+  const index = state.players.findIndex((player) => player.isBot && player.name === name);
+  if (index < 0)
+    throw new Error("这个电脑座位已经不在了");
+  state.players.splice(index, 1);
+  log(state, `${name}离开了座位，等朋友加入`);
+}
+function startGame(state) {
+  if (state.phase !== "lobby")
+    throw new Error("游戏已经开始了");
+  if (state.players.length < 4) {
+    throw new Error(`还差 ${4 - state.players.length} 个人，先等朋友加入，或者点“加电脑”补位`);
+  }
+  state.phase = "dice";
+  log(state, "四个人齐了，摇骰子定座位");
+}
+function rollDice(state, player) {
+  if (state.phase !== "dice")
+    throw new Error("现在不是摇骰子的时候");
+  if (player.dice)
+    throw new Error("你已经摇过了");
+  player.dice = [
+    1 + Math.floor(Math.random() * 6),
+    1 + Math.floor(Math.random() * 6)
+  ];
+  player.rollSeq = ++state.rollCounter;
+  log(state, `${player.name}摇出 ${player.dice[0]} + ${player.dice[1]} = ${player.dice[0] + player.dice[1]} 点`);
+}
+function assignSeatsAndStart(state) {
+  const sorted = [...state.players].sort((a, b) => {
+    const sumA = (a.dice?.[0] ?? 0) + (a.dice?.[1] ?? 0);
+    const sumB = (b.dice?.[0] ?? 0) + (b.dice?.[1] ?? 0);
+    if (sumB !== sumA)
+      return sumB - sumA;
+    return (a.rollSeq ?? 0) - (b.rollSeq ?? 0);
+  });
+  sorted.forEach((player, seat) => {
+    player.seat = seat;
+  });
+  state.players = sorted;
+  state.dealerSeat = 0;
+  state.round = 1;
+  log(state, `座位定好：${sorted.map((p, i) => `${WIND_NAMES[i]}位 ${p.name}`).join("，")}，东位坐庄`);
+  startRound(state);
+}
+function restartGame(state) {
+  if (state.phase === "lobby")
+    throw new Error("还没开局，不用重新开");
+  for (const player of state.players) {
+    player.score = 0;
+    player.seat = null;
+    player.dice = null;
+    player.rollSeq = null;
+    player.hand = [];
+    player.melds = [];
+    player.flowers = [];
+    player.discards = [];
+  }
+  state.round = 0;
+  state.dealerSeat = 0;
+  state.result = null;
+  state.awaiting = null;
+  state.piao = null;
+  state.lastDiscard = null;
+  state.discardHistory = [];
+  state.opening = [];
+  state.genQuan = null;
+  state.wall = [];
+  state.indicator = null;
+  state.caishen = null;
+  state.flowerType = null;
+  state.turnSeat = 0;
+  state.phase = "dice";
+  log(state, "重新开局，分数清零，摇骰子定座位");
+}
+function nextRound(state) {
+  if (state.phase !== "roundEnd")
+    throw new Error("这一局还没结束");
+  if (state.result && !state.result.liuJu && state.result.winnerSeat !== null) {
+    state.dealerSeat = state.result.winnerSeat;
+  }
+  state.round += 1;
+  startRound(state);
+}
+function tileUsefulness(hand, tile, caishen) {
+  if (tile === caishen)
+    return 999;
+  const copies = hand.filter((t) => t === tile).length;
+  let score = (copies - 1) * 4;
+  if (isSuit(tile)) {
+    const suit = tile[0];
+    const rank = rankOf(tile);
+    for (const delta of [-2, -1, 1, 2]) {
+      const neighbor = `${suit}${rank + delta}`;
+      if (neighbor !== caishen && hand.includes(neighbor)) {
+        score += 3 - Math.abs(delta);
+      }
+    }
+    if (rank === 1 || rank === 9)
+      score -= 0.5;
+  }
+  return score;
+}
+function botChooseDiscard(state, seat) {
+  const player = playerAt(state, seat);
+  const caishen = state.caishen;
+  const hand = player.hand;
+  const meldCount = player.melds.length;
+  if (hand.filter((t) => t === caishen).length >= 3 && canHu(hand, meldCount, caishen)) {
+    return caishen;
+  }
+  if (hand.includes(caishen) && !(state.piao && state.piao.seat !== seat)) {
+    const rest = [...hand];
+    rest.splice(rest.indexOf(caishen), 1);
+    if (isBaotou(rest, meldCount, caishen, state.flowerType))
+      return caishen;
+  }
+  const candidates = [...new Set(hand.filter((t) => t !== caishen))];
+  if (candidates.length === 0)
+    return hand[0];
+  const byUsefulness = [...candidates].sort((a, b) => tileUsefulness(hand, a, caishen) - tileUsefulness(hand, b, caishen));
+  let bestTenpai = null;
+  for (const tile of byUsefulness.slice(0, 7)) {
+    const rest = [...hand];
+    rest.splice(rest.indexOf(tile), 1);
+    let waits = 0;
+    for (const t of PLAYABLE_TYPES) {
+      if (t === state.flowerType)
+        continue;
+      if (canHuNow([...rest, t], player.melds, caishen, state.flowerType, t))
+        waits++;
+    }
+    if (waits > 0 && (!bestTenpai || waits > bestTenpai.waits)) {
+      bestTenpai = { tile, waits };
+    }
+  }
+  if (bestTenpai)
+    return bestTenpai.tile;
+  let worst = candidates[0];
+  let worstScore = Infinity;
+  for (const tile of candidates) {
+    const score = tileUsefulness(hand, tile, caishen) + Math.random() * 0.4;
+    if (score < worstScore) {
+      worstScore = score;
+      worst = tile;
+    }
+  }
+  return worst;
+}
+function botClaimDecision(state, option, tile) {
+  const player = playerAt(state, option.seat);
+  const caishen = state.caishen;
+  const genQuan = state.genQuan;
+  if (genQuan?.alive && genQuan.tile !== null && tile === genQuan.tile) {
+    const shangjiaSeat = (state.dealerSeat + 3) % 4;
+    const canStillFollow = player.hand.includes(genQuan.tile) || option.seat === shangjiaSeat && player.hand.includes(caishen);
+    if (option.chiCombos.length > 0 && canStillFollow) {
+      return { claim: "chi", chiTiles: option.chiCombos[0] };
+    }
+    if (option.canPeng || option.canGang)
+      return { claim: "pass" };
+  }
+  if (option.canGang)
+    return { claim: "gang" };
+  const hand = player.hand.filter((t) => !isFlowerTile(state, t));
+  const { counts } = splitWilds(hand, caishen);
+  let pairs = 0;
+  for (const count of counts.values())
+    if (count >= 2)
+      pairs++;
+  const sevenPairsOriented = player.melds.length === 0 && pairs >= 4;
+  if (option.canPeng && !sevenPairsOriented)
+    return { claim: "peng" };
+  for (const combo of option.chiCombos) {
+    const rest = [...hand];
+    for (const t of combo)
+      rest.splice(rest.indexOf(t), 1);
+    const meldsAfter = [
+      ...player.melds,
+      { type: "chi", tiles: [...combo, tile], fromSeat: null }
+    ];
+    for (const discard of new Set(rest.filter((t) => t !== caishen))) {
+      const after = [...rest];
+      after.splice(after.indexOf(discard), 1);
+      const tenpai = PLAYABLE_TYPES.some((t) => t !== state.flowerType && canHuNow([...after, t], meldsAfter, caishen, state.flowerType, t));
+      if (tenpai)
+        return { claim: "chi", chiTiles: combo };
+    }
+  }
+  return { claim: "pass" };
+}
+function isBotControlled(player) {
+  return player.isBot || player.auto;
+}
+function botDiscardTurn(state, seat) {
+  const awaiting = state.awaiting;
+  if (!awaiting || awaiting.kind !== "discard")
+    return;
+  const player = playerAt(state, seat);
+  const caishen = state.caishen;
+  if (!mustDiscardBeforeHu(state, seat) && canHuNow(player.hand, player.melds, caishen, state.flowerType, awaiting.drawnTile, awaiting.fromGang)) {
+    doHu(state, seat, awaiting.fromGang, awaiting.drawnTile);
+    return;
+  }
+  const moDa = state.piao !== null && state.piao.seat !== seat;
+  if (moDa && awaiting.drawnTile) {
+    doDiscard(state, seat, awaiting.drawnTile);
+    return;
+  }
+  const followTile = genQuanFollowTile(state, seat);
+  if (followTile) {
+    doDiscard(state, seat, followTile);
+    return;
+  }
+  const gangs = selfGangOptions(state, seat);
+  const pairs = (() => {
+    const { counts } = splitWilds(player.hand, caishen);
+    let n = 0;
+    for (const count of counts.values())
+      if (count >= 2)
+        n++;
+    return n;
+  })();
+  const gang = gangs.find((g) => !(g.kind === "angang" && player.melds.length === 0 && pairs >= 6));
+  if (gang) {
+    doSelfGang(state, seat, gang.tile);
+    return;
+  }
+  doDiscard(state, seat, botChooseDiscard(state, seat));
+}
+function advance(state) {
+  for (let iter = 0;iter < 1000; iter++) {
+    if (state.phase === "dice") {
+      const waitingHuman = state.players.some((p) => !isBotControlled(p) && !p.dice);
+      if (waitingHuman)
+        return;
+      for (const player of state.players) {
+        if (!player.dice)
+          rollDice(state, player);
+      }
+      assignSeatsAndStart(state);
+      continue;
+    }
+    if (state.phase !== "playing" || !state.awaiting)
+      return;
+    const awaiting = state.awaiting;
+    if (awaiting.kind === "discard") {
+      const player = playerAt(state, awaiting.seat);
+      if (!isBotControlled(player))
+        return;
+      botDiscardTurn(state, awaiting.seat);
+      continue;
+    }
+    let filledBot = false;
+    for (const option of awaiting.options) {
+      if (awaiting.responses[String(option.seat)])
+        continue;
+      const player = playerAt(state, option.seat);
+      if (isBotControlled(player)) {
+        awaiting.responses[String(option.seat)] = botClaimDecision(state, option, awaiting.tile);
+        filledBot = true;
+      }
+    }
+    const allResponded = awaiting.options.every((o) => awaiting.responses[String(o.seat)]);
+    if (allResponded) {
+      resolveClaims(state);
+      continue;
+    }
+    if (!filledBot)
+      return;
+  }
+}
+
+// game.ts
+function myPlayer(state, key) {
+  return state.players.find((p) => p.key === key) ?? null;
+}
+function requirePlayer(state, key) {
+  const p = myPlayer(state, key);
+  if (!p)
+    throw new Error("你不在这个房间里");
+  return p;
+}
+function buildView(state, key) {
+  const me = myPlayer(state, key);
+  const mySeat = me?.seat ?? null;
+  const awaiting = state.awaiting;
+  const revealHands = state.phase === "roundEnd";
+  let myClaim = null;
+  let claimWaitingSeats = [];
+  if (awaiting?.kind === "claim") {
+    claimWaitingSeats = awaiting.options.filter((o) => !awaiting.responses[String(o.seat)]).map((o) => o.seat);
+    const mine = awaiting.options.find((o) => o.seat === mySeat);
+    if (mine && mySeat !== null && !awaiting.responses[String(mySeat)]) {
+      myClaim = {
+        canPeng: mine.canPeng,
+        canGang: mine.canGang,
+        chiCombos: mine.chiCombos
+      };
+    }
+  }
+  const myDiscardTurn = awaiting?.kind === "discard" && mySeat !== null && awaiting.seat === mySeat;
+  const myHu = myDiscardTurn && me !== null && state.caishen !== null && awaiting?.kind === "discard" && mySeat !== null && !mustDiscardBeforeHu(state, mySeat) ? canHuNow(me.hand, me.melds, state.caishen, state.flowerType, awaiting.drawnTile, awaiting.fromGang) : false;
+  let myWaits = [];
+  let myBaotou = false;
+  if (state.phase === "playing" && me !== null && me.openingDone !== false && state.caishen !== null) {
+    let waitingHand = null;
+    if (me.hand.length === 13 - 3 * me.melds.length) {
+      waitingHand = me.hand;
+    } else if (awaiting?.kind === "discard" && awaiting.seat === mySeat && awaiting.drawnTile !== null && me.hand.includes(awaiting.drawnTile)) {
+      waitingHand = [...me.hand];
+      waitingHand.splice(waitingHand.indexOf(awaiting.drawnTile), 1);
+    }
+    const waits = waitingHand ? waitingTiles(waitingHand, me.melds, state.caishen, state.flowerType) : [];
+    if (waitingHand && waits.length > 0) {
+      myBaotou = isBaotou(waitingHand, me.melds.length, state.caishen, state.flowerType);
+      const visible = new Map;
+      const see = (tile) => visible.set(tile, (visible.get(tile) ?? 0) + 1);
+      me.hand.forEach(see);
+      for (const p of state.players) {
+        p.melds.forEach((meld) => meld.tiles.forEach(see));
+        p.flowers.forEach(see);
+      }
+      (state.discardHistory ?? []).filter((record) => record.claimedBy === null).forEach((record) => see(record.tile));
+      if (state.indicator)
+        see(state.indicator);
+      myWaits = waits.map((tile) => ({
+        tile,
+        remaining: Math.max(0, 4 - (visible.get(tile) ?? 0))
+      }));
+    }
+  }
+  const moDa = myDiscardTurn && state.piao !== null && state.piao.seat !== mySeat;
+  return {
+    code: state.code,
+    phase: state.phase,
+    round: state.round,
+    dealerSeat: state.dealerSeat,
+    isHost: state.hostKey === key,
+    mySeat,
+    indicator: state.indicator,
+    caishen: state.caishen,
+    flowerType: state.flowerType,
+    wallCount: state.wall.length,
+    players: state.players.map((p) => ({
+      name: p.name,
+      isBot: p.isBot,
+      auto: p.auto,
+      isMe: p.key === key,
+      isHost: p.key !== null && p.key === state.hostKey,
+      seat: p.seat,
+      score: p.score,
+      hand: revealHands || p.key === key ? p.hand : null,
+      handCount: p.hand.length,
+      melds: p.melds.map((meld) => meld.type === "angang" && !revealHands && p.key !== key ? { ...meld, tiles: meld.tiles.map(() => "?") } : meld),
+      flowers: p.flowers,
+      discards: p.discards,
+      dice: p.dice
+    })),
+    turnSeat: state.turnSeat,
+    awaitingKind: awaiting?.kind ?? null,
+    awaitingSeat: awaiting?.kind === "discard" ? awaiting.seat : null,
+    drawnTile: myDiscardTurn && awaiting?.kind === "discard" ? awaiting.drawnTile : null,
+    myHu,
+    myWaits,
+    myBaotou,
+    myGangs: myDiscardTurn && mySeat !== null && !moDa ? selfGangOptions(state, mySeat) : [],
+    moDa,
+    claimTile: awaiting?.kind === "claim" ? awaiting.tile : null,
+    claimFromSeat: awaiting?.kind === "claim" ? awaiting.discardSeat : null,
+    myClaim,
+    claimWaitingSeats,
+    piao: state.piao,
+    genQuan: state.phase === "playing" && state.genQuan?.alive ? {
+      tile: state.genQuan.tile,
+      nextSeat: state.genQuan.nextSeat,
+      circles: state.genQuan.circles
+    } : null,
+    lastDiscard: state.lastDiscard,
+    result: state.result,
+    log: state.log.slice(-10),
+    events: (state.events ?? []).slice(-160).map((event) => ({
+      seq: event.seq,
+      kind: event.kind,
+      seat: event.seat,
+      tile: event.tile,
+      action: event.action ?? null,
+      text: event.text,
+      dice: event.dice ?? null,
+      doubleSeat: event.doubleSeat ?? null
+    })),
+    discardHistory: state.discardHistory ?? state.players.flatMap((p) => p.seat === null ? [] : p.discards.map((tile) => ({ seat: p.seat, tile, claimedBy: null }))),
+    opening: (state.opening ?? []).map((record) => {
+      const mine = mySeat !== null && record.seat === mySeat;
+      return {
+        seat: record.seat,
+        initialHand: mine ? record.initialHand : null,
+        initialCount: record.initialHand.length,
+        done: record.done ?? true,
+        batches: record.batches.map((batch) => ({
+          flowers: batch.flowers,
+          replacements: batch.replacements.map((tile) => mine ? tile : null)
+        }))
+      };
+    })
+  };
+}
+function mutate(store, code, fn) {
+  const state = store.get(code);
+  if (!state)
+    throw new Error("房间不存在，检查一下房间号");
+  fn(state);
+  advance(state);
+  return state;
+}
+var ok = { ok: true };
+function cleanName(n) {
+  const s = String(n ?? "").trim();
+  if (!s)
+    throw new Error("先填个昵称");
+  if (s.length > 12)
+    throw new Error("昵称太长了");
+  return s;
+}
+function cleanCode(c) {
+  const s = String(c ?? "").trim();
+  if (!/^\d{6}$/.test(s))
+    throw new Error("房间号是 6 位数字");
+  return s;
+}
+function dispatch(store, key, action, args) {
+  switch (action) {
+    case "createRoom": {
+      const name = cleanName(args.name);
+      for (let i = 0;i < 50; i++) {
+        const code = String(1e5 + Math.floor(Math.random() * 900000));
+        if (store.has(code))
+          continue;
+        store.set(code, newRoom(code, key, name));
+        return { code };
+      }
+      throw new Error("房间号生成失败，再试一次");
+    }
+    case "joinRoom": {
+      const code = cleanCode(args.code);
+      const name = cleanName(args.name);
+      mutate(store, code, (state) => {
+        if (myPlayer(state, key))
+          return;
+        if (state.phase !== "lobby")
+          throw new Error("这局已经开始了，等下一局或换个房间");
+        if (state.players.length >= 4)
+          throw new Error("四个座位都满了，房主移走一个电脑后就能加入");
+        state.players.push(makePlayer(key, name, false));
+        state.log.push(`${name} 加入了房间`);
+      });
+      return { code };
+    }
+    case "getRoom": {
+      const state = store.get(cleanCode(args.code));
+      if (!state)
+        throw new Error("房间不存在，检查一下房间号");
+      return { view: buildView(state, key) };
+    }
+    case "myRooms": {
+      const rooms = [];
+      for (const [code, state] of [...store.entries()].reverse()) {
+        if (!state.players.some((p) => p.key === key))
+          continue;
+        rooms.push({ code, phase: state.phase, players: state.players.map((p) => p.name), round: state.round });
+        if (rooms.length >= 5)
+          break;
+      }
+      return { rooms };
+    }
+    case "addBot": {
+      const count = Math.min(3, Math.max(1, Number(args.count ?? 1) | 0));
+      mutate(store, cleanCode(args.code), (state) => {
+        if (state.hostKey !== key)
+          throw new Error("只有房主能加电脑");
+        if (state.players.length + count > 4)
+          throw new Error("空位不够了");
+        for (let i = 0;i < count; i++)
+          addBot(state);
+      });
+      return ok;
+    }
+    case "removeBot":
+      mutate(store, cleanCode(args.code), (state) => {
+        if (state.hostKey !== key)
+          throw new Error("只有房主能移走电脑");
+        removeBot(state, String(args.name ?? ""));
+      });
+      return ok;
+    case "startGame":
+      mutate(store, cleanCode(args.code), (state) => {
+        if (state.hostKey !== key)
+          throw new Error("只有房主能开局");
+        startGame(state);
+      });
+      return ok;
+    case "rollDice":
+      mutate(store, cleanCode(args.code), (state) => {
+        if (args.forAll) {
+          if (state.hostKey !== key)
+            throw new Error("只有房主能替大家摇");
+          for (const player of state.players)
+            if (!player.dice && !player.isBot)
+              rollDice(state, player);
+        } else
+          rollDice(state, requirePlayer(state, key));
+      });
+      return ok;
+    case "act":
+      mutate(store, cleanCode(args.code), (state) => {
+        const player = requirePlayer(state, key);
+        if (player.seat === null)
+          throw new Error("还没定座位");
+        const seat = player.seat;
+        if (args.type === "discard") {
+          if (!args.tile)
+            throw new Error("选一张牌打出");
+          doDiscard(state, seat, args.tile);
+        } else if (args.type === "hu")
+          doSelfHu(state, seat);
+        else if (args.type === "gang") {
+          if (!args.tile)
+            throw new Error("选要杠的牌");
+          doSelfGang(state, seat, args.tile);
+        } else {
+          if (!args.claim)
+            throw new Error("选吃、碰、杠或过");
+          respondClaim(state, seat, { claim: args.claim, chiTiles: args.chiTiles });
+        }
+      });
+      return ok;
+    case "nextRound":
+      mutate(store, cleanCode(args.code), (state) => {
+        requirePlayer(state, key);
+        nextRound(state);
+      });
+      return ok;
+    case "restartGame":
+      mutate(store, cleanCode(args.code), (state) => {
+        if (state.hostKey !== key)
+          throw new Error("只有房主能重新开局");
+        restartGame(state);
+      });
+      return ok;
+    case "setAuto":
+      mutate(store, cleanCode(args.code), (state) => {
+        const target = args.seat !== null && args.seat !== undefined ? state.players.find((p) => p.seat === args.seat) : state.players.find((p) => p.name === args.playerName);
+        if (!target || target.isBot)
+          throw new Error("找不到这位玩家");
+        if (target.key !== key && state.hostKey !== key)
+          throw new Error("只能托管自己，房主可以托管别人");
+        target.auto = !!args.auto;
+        state.log.push(args.auto ? `${target.name} 开了托管` : `${target.name} 取消托管`);
+      });
+      return ok;
+    case "leaveRoom":
+      mutate(store, cleanCode(args.code), (state) => {
+        const player = requirePlayer(state, key);
+        if (state.phase === "lobby") {
+          state.players = state.players.filter((p) => p.key !== key);
+          state.log.push(`${player.name} 离开了房间`);
+          if (state.hostKey === key) {
+            const next = state.players.find((p) => !p.isBot);
+            if (next?.key)
+              state.hostKey = next.key;
+          }
+        } else {
+          player.auto = true;
+          state.log.push(`${player.name} 暂时离开，电脑托管`);
+        }
+      });
+      return ok;
+    default:
+      throw new Error("未知操作");
+  }
+}
+
+// server.ts
+var PORT = Number(process.env.PORT || 3000);
+var BASE_DIR = dirname(fileURLToPath(import.meta.url));
+var PUBLIC_DIR = BASE_DIR;
+var DATA_FILE = join(BASE_DIR, "rooms.json");
+var store = new Map;
+try {
+  if (existsSync(DATA_FILE)) {
+    const raw = JSON.parse(readFileSync(DATA_FILE, "utf8"));
+    for (const [code, state] of Object.entries(raw))
+      store.set(code, state);
+    console.log(`已恢复 ${store.size} 个房间`);
+  }
+} catch (e) {
+  console.error("恢复房间数据失败，从空开始", e);
+}
+var saveTimer = null;
+function scheduleSave() {
+  if (saveTimer)
+    return;
+  saveTimer = setTimeout(() => {
+    saveTimer = null;
+    try {
+      writeFileSync(DATA_FILE, JSON.stringify(Object.fromEntries(store)));
+    } catch (e) {
+      console.error("保存房间失败", e);
+    }
+  }, 500);
+}
+var MIME = {
+  ".html": "text/html; charset=utf-8",
+  ".js": "text/javascript; charset=utf-8",
+  ".css": "text/css; charset=utf-8",
+  ".mp3": "audio/mpeg",
+  ".webp": "image/webp",
+  ".png": "image/png",
+  ".jpg": "image/jpeg",
+  ".svg": "image/svg+xml",
+  ".woff2": "font/woff2",
+  ".json": "application/json",
+  ".ico": "image/x-icon"
+};
+function identity(req, res) {
+  const cookie = String(req.headers.cookie || "");
+  const m = cookie.match(/(?:^|;\s*)ajmj_id=([A-Za-z0-9-]+)/);
+  if (m)
+    return `web:${m[1]}`;
+  const id = randomUUID();
+  res.setHeader("Set-Cookie", `ajmj_id=${id}; Path=/; Max-Age=31536000; SameSite=Lax`);
+  return `web:${id}`;
+}
+var server = createServer((req, res) => {
+  const url = new URL(req.url || "/", "http://localhost");
+  const key = identity(req, res);
+  if (req.method === "POST" && url.pathname === "/actions") {
+    let body = "";
+    req.on("data", (c) => {
+      body += c;
+      if (body.length > 1e6)
+        req.destroy();
+    });
+    req.on("end", () => {
+      res.setHeader("Content-Type", "application/json; charset=utf-8");
+      try {
+        const { action, args } = JSON.parse(body || "{}");
+        const result = dispatch(store, key, String(action), args ?? {});
+        if (action !== "getRoom" && action !== "myRooms")
+          scheduleSave();
+        res.end(JSON.stringify(result));
+      } catch (e) {
+        res.end(JSON.stringify({ error: e?.message || "出错了，再试一次" }));
+      }
+    });
+    return;
+  }
+  let path = url.pathname === "/" ? "/index.html" : url.pathname;
+  const file = normalize(join(PUBLIC_DIR, path));
+  if (!file.startsWith(PUBLIC_DIR) || !existsSync(file)) {
+    const index = join(PUBLIC_DIR, "index.html");
+    res.setHeader("Content-Type", MIME[".html"]);
+    res.end(readFileSync(index));
+    return;
+  }
+  res.setHeader("Content-Type", MIME[extname(file)] || "application/octet-stream");
+  res.setHeader("Cache-Control", path === "/index.html" ? "no-cache" : "public, max-age=86400");
+  res.end(readFileSync(file));
+});
+server.listen(PORT, "0.0.0.0", () => {
+  console.log(`安吉麻将已启动：http://localhost:${PORT}`);
+  console.log("同一 WiFi 下的朋友可用本机局域网 IP 加端口访问；放到云服务器上后把网址发微信即可。");
+});
