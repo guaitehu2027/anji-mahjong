@@ -1986,6 +1986,20 @@ function handleAction(key, action, args) {
     saveGate();
     return { ok: true, token: gateTokenFor(), message: null };
   }
+  if (action === "verifyAdminPassword") {
+    try {
+      requireGate(args?.gateToken);
+    } catch (e) {
+      return { ok: false, message: e.message };
+    }
+    const adminPassword = typedPassword(args?.adminPassword);
+    if (!adminPassword)
+      return { ok: false, message: "先输入管理密码" };
+    const adminError = verifyGatePassword(adminPassword, gate.adminSalt, gate.adminHash, gate.adminIterations, "管理密码不对，只有房主本人能进管理员界面");
+    if (adminError)
+      return { ok: false, message: adminError };
+    return { ok: true, message: null };
+  }
   if (action === "listPlayers") {
     try {
       requireGate(args?.gateToken);
