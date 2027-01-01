@@ -114,6 +114,7 @@ function log(state, message, event) {
       kind: event.kind,
       seat: event.seat,
       tile: event.tile ?? null,
+      tiles: event.tiles,
       action: event.action,
       text: event.text,
       dice: event.dice,
@@ -130,6 +131,12 @@ function playerAt(state, seat) {
   if (!player)
     throw new Error("座位不存在");
   return player;
+}
+function markSiCaiShen(state, seat) {
+  const player = playerAt(state, seat);
+  if (state.caishen !== null && player.hand.filter((t) => t === state.caishen).length >= 4) {
+    player.siCaiShen = true;
+  }
 }
 function newRoom(code, hostKey, hostName, hostAvatarKey = null) {
   return {
@@ -150,7 +157,6 @@ function newRoom(code, hostKey, hostName, hostAvatarKey = null) {
     result: null,
     log: [`${hostName} 创建了房间`],
     rollCounter: 0,
-    diceNextAt: 0,
     events: [],
     eventSeq: 0,
     discardHistory: [],
@@ -321,6 +327,8 @@ var PLAYABLE_TYPES = [
 function isBaotou(waitingHand, meldCount, caishen, flowerType) {
   if (waitingHand.length !== 13 - 3 * meldCount)
     return false;
+  if (waitingHand.filter((t) => t === caishen).length >= 4)
+    return true;
   return PLAYABLE_TYPES.filter((t) => t !== flowerType).every((t) => canHu([...waitingHand, t], meldCount, caishen));
 }
 function isBaotouHand(hand, meldCount, caishen, flowerType, drawnTile) {
@@ -353,12 +361,18 @@ function isQingYiSe(hand, melds, caishen) {
   const suitsPresent = new Set(nonWildTiles.map((t) => t[0]));
   return suitsPresent.size === 1 && SUITS.includes([...suitsPresent][0] ?? "");
 }
-function canHuNow(hand, melds, caishen, flowerType, drawnTile, fromGang = false) {
-  if (!canHu(hand, melds.length, caishen))
+function canHuNow(hand, melds, caishen, flowerType, drawnTile, fromGang = false, siCaiShen = false) {
+  if (hand.length !== 14 - 3 * melds.length)
     return false;
   const wilds = hand.filter((t) => t === caishen).length;
+  if (wilds >= 4)
+    return true;
+  if (!canHu(hand, melds.length, caishen))
+    return false;
+  if (isQingYiSe(hand, melds, caishen))
+    return true;
   if (wilds >= 3) {
-    return fromGang && isBaotouHand(hand, melds.length, caishen, flowerType, drawnTile);
+    return (fromGang || siCaiShen) && isBaotouHand(hand, melds.length, caishen, flowerType, drawnTile);
   }
   if (fromGang)
     return true;
@@ -366,13 +380,14 @@ function canHuNow(hand, melds, caishen, flowerType, drawnTile, fromGang = false)
     return true;
   if (melds.length === 0 && isShisanLan(hand, caishen))
     return true;
-  if (isQingYiSe(hand, melds, caishen))
-    return true;
   return isBaotouHand(hand, melds.length, caishen, flowerType, drawnTile);
 }
 function mustDiscardBeforeHu(state, seat) {
   const awaiting = state.awaiting;
   if (!awaiting || awaiting.kind !== "discard" || awaiting.seat !== seat) {
+    return false;
+  }
+  if (state.caishen !== null && playerAt(state, seat).hand.filter((t) => t === state.caishen).length >= 4) {
     return false;
   }
   if (awaiting.drawnTile !== null)
@@ -395,10 +410,10 @@ function chiDiscardForbidden(state, seat) {
     return null;
   return tile;
 }
-function waitingTiles(hand, melds, caishen, flowerType) {
+function waitingTiles(hand, melds, caishen, flowerType, siCaiShen = false) {
   if (hand.length !== 13 - 3 * melds.length)
     return [];
-  return PLAYABLE_TYPES.filter((t) => t !== flowerType && canHuNow([...hand, t], melds, caishen, flowerType, t));
+  return PLAYABLE_TYPES.filter((t) => t !== flowerType && canHuNow([...hand, t], melds, caishen, flowerType, t, false, siCaiShen));
 }
 function computeScore(state, seat, fromGang, drawnTile) {
   const player = playerAt(state, seat);
@@ -406,11 +421,16 @@ function computeScore(state, seat, fromGang, drawnTile) {
   const hand = player.hand;
   const meldCount = player.melds.length;
   const lines = [];
+  const wilds = hand.filter((t) => t === caishen).length;
+  const siCaiShen = wilds >= 4 || player.siCaiShen === true;
+  const siCaiUnformed = wilds >= 4 && !canHu(hand, meldCount, caishen);
   if (state.piao && state.piao.seat === seat) {
     lines.push({
       label: state.piao.count > 1 ? `飘 ×${state.piao.count}` : "飘",
       points: 10 * state.piao.count
     });
+    if (siCaiShen)
+      lines.push({ label: "四财神胡", points: 20 });
     if (player.flowers.length > 0) {
       lines.push({
         label: `花 ×${player.flowers.length}`,
@@ -422,31 +442,35 @@ function computeScore(state, seat, fromGang, drawnTile) {
   }
   const baotou = isBaotouHand(hand, meldCount, caishen, state.flowerType, drawnTile);
   const typeLines = [];
-  if (meldCount === 0 && isSevenPairs(hand, caishen) && !hand.includes(caishen)) {
-    typeLines.push({ label: "清七对", points: 10 });
-  }
-  if (isQingYiSe(hand, player.melds, caishen)) {
-    typeLines.push({ label: "清一色", points: 20 });
-  }
-  if (isDaDiao(hand, meldCount))
-    typeLines.push({ label: "大吊", points: 20 });
-  if (player.flowers.length === 0 && !hand.includes(caishen)) {
-    typeLines.push({ label: "无花无财", points: 20 });
-  }
-  if (meldCount === 0 && isShisanLan(hand, caishen)) {
-    typeLines.push({ label: "十三烂", points: 20 });
+  if (!siCaiUnformed) {
+    if (meldCount === 0 && isSevenPairs(hand, caishen) && !hand.includes(caishen)) {
+      typeLines.push({ label: "清七对", points: 10 });
+    }
+    if (isQingYiSe(hand, player.melds, caishen)) {
+      typeLines.push({ label: "清一色", points: 20 });
+    }
+    if (isDaDiao(hand, meldCount))
+      typeLines.push({ label: "大吊", points: 20 });
+    if (player.flowers.length === 0 && !hand.includes(caishen)) {
+      typeLines.push({ label: "无花无财", points: 20 });
+    }
+    if (meldCount === 0 && isShisanLan(hand, caishen)) {
+      typeLines.push({ label: "十三烂", points: 20 });
+    }
   }
   if (typeLines.length > 0) {
     lines.push(...typeLines);
-  } else if (meldCount === 0 && isSevenPairs(hand, caishen)) {
+  } else if (wilds >= 4) {} else if (meldCount === 0 && isSevenPairs(hand, caishen)) {
     lines.push({ label: baotou ? "爆头（七对）" : "七对", points: 2 });
   } else {
     lines.push({ label: baotou ? "爆头" : "平胡", points: 2 });
   }
+  if (siCaiShen)
+    lines.push({ label: "四财神胡", points: 20 });
   if (player.flowers.length > 0) {
     lines.push({ label: `花 ×${player.flowers.length}`, points: player.flowers.length });
   }
-  if (fromGang) {
+  if (fromGang && !siCaiUnformed) {
     lines.push(baotou ? { label: "杠爆", points: 5 } : { label: "杠开", points: 3 });
   }
   const jieHu = state.piao !== null && state.piao.seat !== seat;
@@ -469,13 +493,14 @@ function startRound(state) {
   const indicator = state.wall.pop();
   state.indicator = indicator;
   state.caishen = nextInSequence(indicator);
-  state.flowerType = isSuit(indicator) || WINDS.includes(indicator) ? indicator : null;
+  state.flowerType = isSuit(indicator) || WINDS.includes(indicator) ? indicator : "N";
   for (const player of state.players) {
     player.hand = [];
     player.melds = [];
     player.flowers = [];
     player.discards = [];
     player.openingDone = false;
+    player.siCaiShen = false;
   }
   for (let seat = 0;seat < 4; seat++) {
     const count = seat === state.dealerSeat ? 14 : 13;
@@ -517,32 +542,48 @@ function processOpening(state, seat) {
     return { ok: true, replaced: false };
   const record = (state.opening ?? []).find((r) => r.seat === seat);
   let replaced = false;
+  const allFlowers = [];
   for (;; ) {
     const flowers = player.hand.filter((t) => isFlowerTile(state, t));
     if (flowers.length === 0)
       break;
     replaced = true;
+    allFlowers.push(...flowers);
     player.hand = player.hand.filter((t) => !isFlowerTile(state, t));
     const replacements = [];
     for (const flower of flowers) {
       player.flowers.push(flower);
       if (state.wall.length === 0) {
-        logFlower(state, seat, flower, true);
+        record?.batches.push({ flowers, replacements });
+        logBuhua(state, seat, allFlowers);
         endLiuJu(state);
         return { ok: false, replaced };
       }
       const replacement = state.wall.pop();
       replacements.push(replacement);
       player.hand.push(replacement);
-      logFlower(state, seat, flower, true);
     }
     record?.batches.push({ flowers, replacements });
   }
+  if (allFlowers.length > 0)
+    logBuhua(state, seat, allFlowers);
   player.hand = sortHand(player.hand);
+  markSiCaiShen(state, seat);
   player.openingDone = true;
   if (record)
     record.done = true;
   return { ok: true, replaced };
+}
+function logBuhua(state, seat, flowers) {
+  const player = playerAt(state, seat);
+  log(state, `${player.name}补花：${flowers.map(tileName).join("、")}`, {
+    kind: "flower",
+    seat,
+    tile: flowers[0] ?? null,
+    tiles: [...flowers],
+    action: "buhua",
+    text: `${shortName(player.name)}补花`
+  });
 }
 function endLiuJu(state) {
   state.phase = "roundEnd";
@@ -588,22 +629,25 @@ function doHu(state, seat, fromGang, drawnTile) {
     text: `${shortName(player.name)}${jieHu ? "截胡" : "自摸胡牌"}，每家给${perPayer}分`
   });
 }
-function logFlower(state, seat, tile, opening = false) {
+function logFlower(state, seat, tile, action = "flower") {
   const player = playerAt(state, seat);
-  log(state, opening ? `${player.name}把${tileName(tile)}拿出来放到边上，喊杠补摸` : `${player.name}摸到${tileName(tile)}，喊杠补摸`, {
+  log(state, action === "flowerDraw" ? `${player.name}摸到${tileName(tile)}` : action === "flowerGang" ? `${player.name}杠${tileName(tile)}，补摸一张` : `${player.name}摸到${tileName(tile)}，喊杠补摸`, {
     kind: "flower",
     seat,
     tile,
-    action: "flower",
-    text: opening ? `${shortName(player.name)}补花，${tileName(tile)}，杠` : `${shortName(player.name)}摸到${tileName(tile)}，杠`
+    action,
+    text: action === "flowerDraw" ? `${shortName(player.name)}摸到${tileName(tile)}` : action === "flowerGang" ? `${shortName(player.name)}杠，补摸一张` : `${shortName(player.name)}摸到${tileName(tile)}，杠`
   });
 }
 function drawFor(state, seat, fromGang, chiForbiddenTile = null, chiWasLastMeld = false) {
   if (!processOpening(state, seat).ok)
     return;
+  drawTileFor(state, seat, fromGang, fromGang, chiForbiddenTile, chiWasLastMeld);
+}
+function drawTileFor(state, seat, replacementStart, gangDrawStart, chiForbiddenTile = null, chiWasLastMeld = false) {
   const player = playerAt(state, seat);
-  let replacement = fromGang;
-  let gangDraw = fromGang;
+  let replacement = replacementStart;
+  let gangDraw = gangDrawStart;
   for (;; ) {
     if (state.wall.length === 0) {
       endLiuJu(state);
@@ -611,6 +655,18 @@ function drawFor(state, seat, fromGang, chiForbiddenTile = null, chiWasLastMeld 
     }
     const tile = replacement ? state.wall.pop() : state.wall.shift();
     if (isFlowerTile(state, tile)) {
+      if (!isBotControlled(player)) {
+        state.turnSeat = seat;
+        state.awaiting = {
+          kind: "flowerGang",
+          seat,
+          tile,
+          chiForbiddenTile,
+          chiWasLastMeld
+        };
+        logFlower(state, seat, tile, "flowerDraw");
+        return;
+      }
       player.flowers.push(tile);
       logFlower(state, seat, tile);
       replacement = true;
@@ -618,6 +674,7 @@ function drawFor(state, seat, fromGang, chiForbiddenTile = null, chiWasLastMeld 
       continue;
     }
     player.hand = sortHand([...player.hand, tile]);
+    markSiCaiShen(state, seat);
     state.turnSeat = seat;
     state.awaiting = {
       kind: "discard",
@@ -629,6 +686,16 @@ function drawFor(state, seat, fromGang, chiForbiddenTile = null, chiWasLastMeld 
     };
     return;
   }
+}
+function doFlowerGang(state, seat) {
+  const awaiting = state.awaiting;
+  if (!awaiting || awaiting.kind !== "flowerGang" || awaiting.seat !== seat) {
+    throw new Error("现在没有花要杠");
+  }
+  const player = playerAt(state, seat);
+  player.flowers.push(awaiting.tile);
+  logFlower(state, seat, awaiting.tile, "flowerGang");
+  drawTileFor(state, seat, true, true, awaiting.chiForbiddenTile ?? null, awaiting.chiWasLastMeld ?? false);
 }
 function claimOptionsFor(state, discardSeat, tile) {
   if (tile === state.caishen)
@@ -768,6 +835,7 @@ function doDiscard(state, seat, tile) {
     throw new Error("还没轮到你出牌");
   }
   const player = playerAt(state, seat);
+  markSiCaiShen(state, seat);
   const idx = player.hand.indexOf(tile);
   if (idx < 0)
     throw new Error("手里没有这张牌");
@@ -816,22 +884,33 @@ function doDiscard(state, seat, tile) {
     text: `${shortName(player.name)}打出${tileName(tile)}`
   });
   trackGenQuan(state, seat, tile);
-  const options = state.piao && state.piao.seat === seat ? [] : claimOptionsFor(state, seat, tile);
+  let options = state.piao && state.piao.seat === seat ? [] : claimOptionsFor(state, seat, tile);
   if (options.length === 0) {
     drawFor(state, (seat + 1) % 4, false);
-  } else {
-    state.awaiting = {
-      kind: "claim",
-      discardSeat: seat,
-      tile,
-      options,
-      responses: {}
-    };
+    return;
   }
+  const claimants = options.map((option) => option.seat).sort((a, b) => (a - seat + 4) % 4 - (b - seat + 4) % 4);
+  for (const claimantSeat of claimants) {
+    if (!processOpening(state, claimantSeat).ok)
+      return;
+  }
+  options = claimOptionsFor(state, seat, tile);
+  if (options.length === 0) {
+    drawFor(state, (seat + 1) % 4, false);
+    return;
+  }
+  state.awaiting = {
+    kind: "claim",
+    discardSeat: seat,
+    tile,
+    options,
+    responses: {}
+  };
 }
 function applyClaim(state, discardSeat, tile, seat, response) {
   const discarder = playerAt(state, discardSeat);
   const claimant = playerAt(state, seat);
+  markSiCaiShen(state, seat);
   const discardIdx = discarder.discards.lastIndexOf(tile);
   if (discardIdx >= 0)
     discarder.discards.splice(discardIdx, 1);
@@ -1025,12 +1104,12 @@ function doSelfHu(state, seat) {
   if (mustDiscardBeforeHu(state, seat)) {
     throw new Error("吃碰后不能直接胡，先打一张出去，等自摸才能胡");
   }
-  if (!canHu(player.hand, player.melds.length, caishen)) {
+  if (player.hand.filter((t) => t === caishen).length < 4 && !canHu(player.hand, player.melds.length, caishen)) {
     throw new Error("这手牌还不能胡");
   }
-  if (!canHuNow(player.hand, player.melds, caishen, state.flowerType, awaiting.drawnTile, awaiting.fromGang)) {
+  if (!canHuNow(player.hand, player.melds, caishen, state.flowerType, awaiting.drawnTile, awaiting.fromGang, player.siCaiShen === true)) {
     if (player.hand.filter((t) => t === caishen).length >= 3) {
-      throw new Error("手里有三个财神，必须先飘掉一张，或者杠爆才能胡");
+      throw new Error("手里有三个财神，必须先飘掉一张，或者杠爆才能胡（清一色可以直接胡）");
     }
     throw new Error("手里有财神，必须爆头才能胡（十三烂、清一色、杠开、补花杠开除外）");
   }
@@ -1065,7 +1144,6 @@ function startGame(state) {
     throw new Error(`还差 ${4 - state.players.length} 个人，先等朋友加入，或者点“加电脑”补位`);
   }
   state.phase = "dice";
-  state.diceNextAt = 0;
   log(state, "四个人齐了，摇骰子定座位");
 }
 function rollDice(state, player) {
@@ -1073,18 +1151,11 @@ function rollDice(state, player) {
     throw new Error("现在不是摇骰子的时候");
   if (player.dice)
     throw new Error("你已经摇过了");
-  const next = state.players.find((p) => !p.dice);
-  if (next !== player)
-    throw new Error(`还没轮到你，等${next ? next.name : "上一家"}先摇`);
-  if (Date.now() < (state.diceNextAt || 0))
-    throw new Error("等上一家的骰子停稳再摇");
   player.dice = [
     1 + Math.floor(Math.random() * 6),
     1 + Math.floor(Math.random() * 6)
   ];
   player.rollSeq = ++state.rollCounter;
-  const allRolled = state.players.every((p) => p.dice);
-  state.diceNextAt = Date.now() + (allRolled ? 4500 : 2200);
   log(state, `${player.name}摇出 ${player.dice[0]} + ${player.dice[1]} = ${player.dice[0] + player.dice[1]} 点`);
 }
 function assignSeatsAndStart(state) {
@@ -1132,7 +1203,6 @@ function restartGame(state) {
   state.flowerType = null;
   state.turnSeat = 0;
   state.phase = "dice";
-  state.diceNextAt = 0;
   log(state, "重新开局，分数清零，摇骰子定座位");
 }
 function nextRound(state) {
@@ -1193,7 +1263,7 @@ function botChooseDiscard(state, seat) {
     for (const t of PLAYABLE_TYPES) {
       if (t === state.flowerType)
         continue;
-      if (canHuNow([...rest, t], player.melds, caishen, state.flowerType, t))
+      if (canHuNow([...rest, t], player.melds, caishen, state.flowerType, t, false, player.siCaiShen === true))
         waits++;
     }
     if (waits > 0 && (!bestTenpai || waits > bestTenpai.waits)) {
@@ -1243,7 +1313,7 @@ function botClaimDecision(state, option, tile) {
     for (const discard of new Set(discardable)) {
       const after = [...rest];
       after.splice(after.indexOf(discard), 1);
-      const tenpai = PLAYABLE_TYPES.some((t) => t !== state.flowerType && canHuNow([...after, t], meldsAfter, caishen, state.flowerType, t));
+      const tenpai = PLAYABLE_TYPES.some((t) => t !== state.flowerType && canHuNow([...after, t], meldsAfter, caishen, state.flowerType, t, false, player.siCaiShen === true));
       if (tenpai)
         return { claim: "chi", chiTiles: combo };
     }
@@ -1259,7 +1329,7 @@ function botDiscardTurn(state, seat) {
     return;
   const player = playerAt(state, seat);
   const caishen = state.caishen;
-  if (!mustDiscardBeforeHu(state, seat) && canHuNow(player.hand, player.melds, caishen, state.flowerType, awaiting.drawnTile, awaiting.fromGang)) {
+  if (!mustDiscardBeforeHu(state, seat) && canHuNow(player.hand, player.melds, caishen, state.flowerType, awaiting.drawnTile, awaiting.fromGang, player.siCaiShen === true)) {
     doHu(state, seat, awaiting.fromGang, awaiting.drawnTile);
     return;
   }
@@ -1292,18 +1362,15 @@ function botDiscardTurn(state, seat) {
 function advance(state) {
   for (let iter = 0;iter < 1000; iter++) {
     if (state.phase === "dice") {
-      const next = state.players.find((p) => !p.dice);
-      if (!next) {
-        if (Date.now() < (state.diceNextAt || 0))
-          return;
-        assignSeatsAndStart(state);
-        continue;
-      }
-      if (isBotControlled(next) && Date.now() >= (state.diceNextAt || 0)) {
-        rollDice(state, next);
+      const waitingHuman = state.players.some((p) => !isBotControlled(p) && !p.dice);
+      if (waitingHuman)
         return;
+      for (const player of state.players) {
+        if (!player.dice)
+          rollDice(state, player);
       }
-      return;
+      assignSeatsAndStart(state);
+      continue;
     }
     if (state.phase !== "playing" || !state.awaiting)
       return;
@@ -1313,6 +1380,13 @@ function advance(state) {
       if (!isBotControlled(player))
         return;
       botDiscardTurn(state, awaiting.seat);
+      continue;
+    }
+    if (awaiting.kind === "flowerGang") {
+      const player = playerAt(state, awaiting.seat);
+      if (!isBotControlled(player))
+        return;
+      doFlowerGang(state, awaiting.seat);
       continue;
     }
     let filledBot = false;
@@ -1417,7 +1491,7 @@ function buildView(state, key) {
     }
   }
   const myDiscardTurn = awaiting?.kind === "discard" && mySeat !== null && awaiting.seat === mySeat;
-  const myHu = myDiscardTurn && me !== null && state.caishen !== null && awaiting?.kind === "discard" && mySeat !== null && !mustDiscardBeforeHu(state, mySeat) ? canHuNow(me.hand, me.melds, state.caishen, state.flowerType, awaiting.drawnTile, awaiting.fromGang) : false;
+  const myHu = myDiscardTurn && me !== null && state.caishen !== null && awaiting?.kind === "discard" && mySeat !== null && !mustDiscardBeforeHu(state, mySeat) ? canHuNow(me.hand, me.melds, state.caishen, state.flowerType, awaiting.drawnTile, awaiting.fromGang, me.siCaiShen === true) : false;
   let myWaits = [];
   let myBaotou = false;
   if (state.phase === "playing" && me !== null && me.openingDone !== false && state.caishen !== null) {
@@ -1428,7 +1502,7 @@ function buildView(state, key) {
       waitingHand = [...me.hand];
       waitingHand.splice(waitingHand.indexOf(awaiting.drawnTile), 1);
     }
-    const waits = waitingHand ? waitingTiles(waitingHand, me.melds, state.caishen, state.flowerType) : [];
+    const waits = waitingHand ? waitingTiles(waitingHand, me.melds, state.caishen, state.flowerType, me.siCaiShen === true) : [];
     if (waitingHand && waits.length > 0) {
       myBaotou = isBaotou(waitingHand, me.melds.length, state.caishen, state.flowerType);
       const visible = new Map;
@@ -1479,7 +1553,8 @@ function buildView(state, key) {
     })),
     turnSeat: state.turnSeat,
     awaitingKind: awaiting?.kind ?? null,
-    awaitingSeat: awaiting?.kind === "discard" ? awaiting.seat : null,
+    awaitingSeat: awaiting?.kind === "discard" || awaiting?.kind === "flowerGang" ? awaiting.seat : null,
+    flowerGangTile: awaiting?.kind === "flowerGang" ? awaiting.tile : null,
     drawnTile: myDiscardTurn && awaiting?.kind === "discard" ? awaiting.drawnTile : null,
     myForbiddenDiscard: myDiscardTurn && mySeat !== null ? chiDiscardForbidden(state, mySeat) : null,
     myHu,
@@ -1504,6 +1579,7 @@ function buildView(state, key) {
       kind: event.kind,
       seat: event.seat,
       tile: event.tile,
+      tiles: event.tiles ?? null,
       action: event.action ?? null,
       text: event.text,
       dice: event.dice ?? null,
@@ -1584,10 +1660,6 @@ function dispatch(store, profiles, key, action, args) {
       const state = store.get(cleanCode(args.code));
       if (!state)
         throw new Error("房间不存在，检查一下房间号");
-      if (state.phase === "dice") {
-        advance(state);
-        scheduleSave();
-      }
       return { view: buildView(state, key) };
     }
     case "myRooms": {
@@ -1651,9 +1723,9 @@ function dispatch(store, profiles, key, action, args) {
         if (args.forAll) {
           if (state.hostKey !== key)
             throw new Error("只有房主能替大家摇");
-          const next = state.players.find((p) => !p.dice);
-          if (next && !next.isBot && !next.auto)
-            rollDice(state, next);
+          for (const player of state.players)
+            if (!player.dice && !player.isBot)
+              rollDice(state, player);
         } else
           rollDice(state, requirePlayer(state, key));
       });
@@ -1674,7 +1746,9 @@ function dispatch(store, profiles, key, action, args) {
           if (!args.tile)
             throw new Error("选要杠的牌");
           doSelfGang(state, seat, args.tile);
-        } else {
+        } else if (args.type === "flowerGang")
+          doFlowerGang(state, seat);
+        else {
           if (!args.claim)
             throw new Error("选吃、碰、杠或过");
           respondClaim(state, seat, { claim: args.claim, chiTiles: args.chiTiles });
@@ -1836,22 +1910,41 @@ function touchPlayer(key, info = {}) {
         });
         seeded = true;
       } else {
-        if (p.name && rec.name !== p.name) { rec.name = p.name; seeded = true; }
+        if (p.name && rec.name !== p.name) {
+          rec.name = p.name;
+          seeded = true;
+        }
         const av = p.avatarKey ?? profiles.get(p.key) ?? null;
-        if (av && rec.avatarKey !== av) { rec.avatarKey = av; seeded = true; }
-        if (games > (rec.games || 0)) { rec.games = games; seeded = true; }
+        if (av && rec.avatarKey !== av) {
+          rec.avatarKey = av;
+          seeded = true;
+        }
+        if (games > (rec.games || 0)) {
+          rec.games = games;
+          seeded = true;
+        }
       }
     }
   }
   for (const [k, av] of profiles.entries()) {
     if (!playerRegistry.has(k)) {
-      playerRegistry.set(k, { name: null, avatarKey: av ?? null, firstSeen: 0, lastSeen: 0, games: 0 });
+      playerRegistry.set(k, {
+        name: null,
+        avatarKey: av ?? null,
+        firstSeen: 0,
+        lastSeen: 0,
+        games: 0
+      });
       seeded = true;
     }
   }
   if (seeded)
     savePlayers();
 })();
+var AVATAR_FILE_RE2 = /^avatar-[a-f0-9]{32}-\d+-[a-f0-9]{8}\.(jpg|png|webp)$/;
+function registryAvatarUrl(avatarKey) {
+  return avatarKey && AVATAR_FILE_RE2.test(avatarKey) ? `./${avatarKey}` : null;
+}
 var INITIAL_GATE = { salt: "bf97edf2ad621bda357788af90196b84", passwordHash: "7f837267bd5a3a1356b6c735d52d63e4f5391b78d7fbb1163c1e8ba082d60d47", iterations: 120000, adminSalt: "ff0031cc156f6aa9a039dedfbc356fac", adminHash: "2ffa84a0f1b368fa1f51c7829b4bb398175159ceddc67b731ff527fac91b8370", adminIterations: 120000 };
 var GATE_MAX_FAILURES = 10;
 var GATE_LOCK_MS = 120000;
@@ -1986,52 +2079,46 @@ function handleAction(key, action, args) {
     saveGate();
     return { ok: true, token: gateTokenFor(), message: null };
   }
-  if (action === "verifyAdminPassword") {
+  if (action === "verifyAdminPassword" || action === "listPlayers") {
+    const fail = (message) => action === "listPlayers" ? { ok: false, players: [], message } : { ok: false, message };
     try {
       requireGate(args?.gateToken);
     } catch (e) {
-      return { ok: false, message: e.message };
+      return fail(e.message);
     }
     const adminPassword = typedPassword(args?.adminPassword);
     if (!adminPassword)
-      return { ok: false, message: "先输入管理密码" };
-    const adminError = verifyGatePassword(adminPassword, gate.adminSalt, gate.adminHash, gate.adminIterations, "管理密码不对，只有房主本人能进管理员界面");
+      return fail("先输入管理密码");
+    const adminError = verifyGatePassword(adminPassword, gate.adminSalt, gate.adminHash, gate.adminIterations, action === "listPlayers" ? "管理密码不对，只有房主本人能看" : "管理密码不对，只有房主本人能进管理员界面");
     if (adminError)
-      return { ok: false, message: adminError };
-    return { ok: true, message: null };
-  }
-  if (action === "listPlayers") {
-    try {
-      requireGate(args?.gateToken);
-    } catch (e) {
-      return { ok: false, players: [], message: e.message };
-    }
-    const adminPassword = typedPassword(args?.adminPassword);
-    if (!adminPassword)
-      return { ok: false, players: [], message: "先输入管理密码" };
-    const adminError = verifyGatePassword(adminPassword, gate.adminSalt, gate.adminHash, gate.adminIterations, "管理密码不对，只有房主本人能看");
-    if (adminError)
-      return { ok: false, players: [], message: adminError };
-    const players = [...playerRegistry.values()].map((r) => ({
-      name: r.name || "还没填昵称",
-      avatarUrl: avatarUrlFor(r.avatarKey ?? null),
-      firstSeen: r.firstSeen || 0,
-      lastSeen: r.lastSeen || 0,
-      games: r.games || 0
-    })).sort((a, b) => b.lastSeen - a.lastSeen || b.games - a.games);
+      return fail(adminError);
+    if (action === "verifyAdminPassword")
+      return { ok: true, message: null };
+    const players = [...playerRegistry.values()].filter((r) => (r.games || 0) > 0).map((r) => ({
+      name: r.name || "没留昵称",
+      avatarUrl: registryAvatarUrl(r.avatarKey ?? null),
+      gamesPlayed: r.games || 0,
+      lastPlayedAt: r.lastSeen || null
+    })).sort((a, b) => (b.lastPlayedAt || 0) - (a.lastPlayedAt || 0) || b.gamesPlayed - a.gamesPlayed);
     return { ok: true, players, message: null };
   }
   requireGate(args?.gateToken);
   const beforeRooms = new Map([...store.entries()].map(([code, s]) => [code, { phase: s.phase, round: s.round }]));
   const result = dispatch(store, profiles, key, action, args);
   if (action === "createRoom" || action === "joinRoom") {
-    touchPlayer(key, { name: String(args?.name ?? "").trim() || null, avatarKey: profiles.get(key) ?? null });
+    touchPlayer(key, {
+      name: String(args?.name ?? "").trim() || null,
+      avatarKey: profiles.get(key) ?? null
+    });
   } else if (action === "setAvatar" || action === "clearAvatar") {
     touchPlayer(key, { avatarKey: profiles.get(key) ?? null });
   } else if (args?.code && store.has(String(args.code).trim())) {
     const me = store.get(String(args.code).trim()).players.find((p) => p.key === key);
     if (me)
-      touchPlayer(key, { name: me.name, avatarKey: me.avatarKey ?? profiles.get(key) ?? null });
+      touchPlayer(key, {
+        name: me.name,
+        avatarKey: me.avatarKey ?? profiles.get(key) ?? null
+      });
   } else if ((action === "myRooms" || action === "getMyAvatar") && playerRegistry.has(key)) {
     touchPlayer(key, {});
   }
@@ -2105,6 +2192,7 @@ var server = createServer((req, res) => {
           "checkGate",
           "unlockGate",
           "changeGatePassword",
+          "verifyAdminPassword",
           "listPlayers"
         ].includes(action))
           scheduleSave();
