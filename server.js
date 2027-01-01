@@ -150,6 +150,7 @@ function newRoom(code, hostKey, hostName, hostAvatarKey = null) {
     result: null,
     log: [`${hostName} 创建了房间`],
     rollCounter: 0,
+    diceNextAt: 0,
     events: [],
     eventSeq: 0,
     discardHistory: [],
@@ -1064,6 +1065,7 @@ function startGame(state) {
     throw new Error(`还差 ${4 - state.players.length} 个人，先等朋友加入，或者点“加电脑”补位`);
   }
   state.phase = "dice";
+  state.diceNextAt = 0;
   log(state, "四个人齐了，摇骰子定座位");
 }
 function rollDice(state, player) {
@@ -1071,11 +1073,18 @@ function rollDice(state, player) {
     throw new Error("现在不是摇骰子的时候");
   if (player.dice)
     throw new Error("你已经摇过了");
+  const next = state.players.find((p) => !p.dice);
+  if (next !== player)
+    throw new Error(`还没轮到你，等${next ? next.name : "上一家"}先摇`);
+  if (Date.now() < (state.diceNextAt || 0))
+    throw new Error("等上一家的骰子停稳再摇");
   player.dice = [
     1 + Math.floor(Math.random() * 6),
     1 + Math.floor(Math.random() * 6)
   ];
   player.rollSeq = ++state.rollCounter;
+  const allRolled = state.players.every((p) => p.dice);
+  state.diceNextAt = Date.now() + (allRolled ? 4500 : 2200);
   log(state, `${player.name}摇出 ${player.dice[0]} + ${player.dice[1]} = ${player.dice[0] + player.dice[1]} 点`);
 }
 function assignSeatsAndStart(state) {
@@ -1123,6 +1132,7 @@ function restartGame(state) {
   state.flowerType = null;
   state.turnSeat = 0;
   state.phase = "dice";
+  state.diceNextAt = 0;
   log(state, "重新开局，分数清零，摇骰子定座位");
 }
 function nextRound(state) {
@@ -1282,15 +1292,18 @@ function botDiscardTurn(state, seat) {
 function advance(state) {
   for (let iter = 0;iter < 1000; iter++) {
     if (state.phase === "dice") {
-      const waitingHuman = state.players.some((p) => !isBotControlled(p) && !p.dice);
-      if (waitingHuman)
-        return;
-      for (const player of state.players) {
-        if (!player.dice)
-          rollDice(state, player);
+      const next = state.players.find((p) => !p.dice);
+      if (!next) {
+        if (Date.now() < (state.diceNextAt || 0))
+          return;
+        assignSeatsAndStart(state);
+        continue;
       }
-      assignSeatsAndStart(state);
-      continue;
+      if (isBotControlled(next) && Date.now() >= (state.diceNextAt || 0)) {
+        rollDice(state, next);
+        return;
+      }
+      return;
     }
     if (state.phase !== "playing" || !state.awaiting)
       return;
@@ -1461,7 +1474,8 @@ function buildView(state, key) {
       melds: p.melds.map((meld) => meld.type === "angang" && !revealHands && p.key !== key ? { ...meld, tiles: meld.tiles.map(() => "?") } : meld),
       flowers: p.flowers,
       discards: p.discards,
-      dice: p.dice
+      dice: p.dice,
+      rollSeq: p.rollSeq ?? null
     })),
     turnSeat: state.turnSeat,
     awaitingKind: awaiting?.kind ?? null,
@@ -1570,6 +1584,10 @@ function dispatch(store, profiles, key, action, args) {
       const state = store.get(cleanCode(args.code));
       if (!state)
         throw new Error("房间不存在，检查一下房间号");
+      if (state.phase === "dice") {
+        advance(state);
+        scheduleSave();
+      }
       return { view: buildView(state, key) };
     }
     case "myRooms": {
@@ -1633,9 +1651,9 @@ function dispatch(store, profiles, key, action, args) {
         if (args.forAll) {
           if (state.hostKey !== key)
             throw new Error("只有房主能替大家摇");
-          for (const player of state.players)
-            if (!player.dice && !player.isBot)
-              rollDice(state, player);
+          const next = state.players.find((p) => !p.dice);
+          if (next && !next.isBot && !next.auto)
+            rollDice(state, next);
         } else
           rollDice(state, requirePlayer(state, key));
       });
