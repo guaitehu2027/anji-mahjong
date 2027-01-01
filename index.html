@@ -9,7 +9,7 @@
     <link rel="icon" href="data:," />
     <title>安吉麻将</title>
     
-  <link rel="stylesheet" crossorigin href="./index-live16.css"><script type="module" crossorigin src="./index-live16.js"></script></head>
+  <link rel="stylesheet" crossorigin href="./index-live17.css"><script type="module" crossorigin src="./index-live17.js"></script></head>
   <body>
     <div
       data-generated-space-root=""
@@ -74,6 +74,9 @@
     if(shown) return;
     var t=dlg.textContent||"";
     if(t.indexOf("杠开")<0 && t.indexOf("杠爆")<0) return;
+    var h2=dlg.querySelector("h2");
+    var winner=h2?(h2.textContent||"").replace(/\s*(截胡|胡牌)！\s*$/,""):"";
+    if(!winner || t.indexOf(winner+"（我）")<0) return;
     shown=true;
     var el=document.getElementById("gk-overlay")||build();
     el.classList.remove("gk-show"); void el.offsetWidth; el.classList.add("gk-show");
@@ -83,5 +86,20 @@
   new MutationObserver(check).observe(document.documentElement,{childList:true,subtree:true});
 })();
 </script>
+
+<style>
+[aria-label="本局结算"]{padding:6px!important}
+[aria-label="本局结算"]>div{max-width:min(720px,100%)!important;max-height:100%!important;padding:10px!important}
+[aria-label="本局结算"]>div>div{display:grid!important;grid-template-columns:minmax(0,1fr) 228px!important;gap:10px!important;align-items:start!important}
+[aria-label="本局结算"]>div>div>div:nth-child(2)>div:first-child{margin-top:0!important}
+[aria-label="本局结算"] section[aria-label="排名"]{padding:6px!important}
+[aria-label="本局结算"] section[aria-label="排名"] ol{margin-top:4px!important}
+[aria-label="本局结算"] section[aria-label="排名"] li{padding-top:2px!important;padding-bottom:2px!important}
+[aria-label^="下一局准备"]{margin-top:6px!important}
+[aria-label^="下一局准备"]>span>span:first-child{width:28px!important;height:28px!important;overflow:hidden}
+[aria-label^="下一局准备"] img{width:28px!important;height:28px!important}
+[aria-label="本局结算"]>div>div>div:nth-child(2)>button{margin-top:6px!important;padding-top:5px!important;padding-bottom:5px!important;font-size:13px!important;line-height:1.35!important}
+[aria-label="本局结算"] h2{font-size:20px!important}
+</style>
 </body>
 </html>
