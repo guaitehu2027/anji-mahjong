@@ -117,7 +117,8 @@ function log(state, message, event) {
       action: event.action,
       text: event.text,
       dice: event.dice,
-      doubleSeat: event.doubleSeat ?? null
+      doubleSeat: event.doubleSeat ?? null,
+      wall: state.wall.length
     });
     if (state.events.length > 260) {
       state.events.splice(0, state.events.length - 260);
@@ -376,6 +377,22 @@ function mustDiscardBeforeHu(state, seat) {
     return false;
   return awaiting.afterClaim === true || playerAt(state, seat).melds.length > 0;
 }
+function chiDiscardForbidden(state, seat) {
+  const awaiting = state.awaiting;
+  if (!awaiting || awaiting.kind !== "discard" || awaiting.seat !== seat) {
+    return null;
+  }
+  const tile = awaiting.chiForbiddenTile ?? null;
+  if (tile === null)
+    return null;
+  const player = playerAt(state, seat);
+  if (awaiting.chiWasLastMeld && player.melds.length === 4 && player.hand.length === 2) {
+    return null;
+  }
+  if (!player.hand.some((t) => t !== tile))
+    return null;
+  return tile;
+}
 function waitingTiles(hand, melds, caishen, flowerType) {
   if (hand.length !== 13 - 3 * melds.length)
     return [];
@@ -507,14 +524,15 @@ function processOpening(state, seat) {
     const replacements = [];
     for (const flower of flowers) {
       player.flowers.push(flower);
-      logFlower(state, seat, flower, true);
       if (state.wall.length === 0) {
+        logFlower(state, seat, flower, true);
         endLiuJu(state);
         return { ok: false, replaced };
       }
       const replacement = state.wall.pop();
       replacements.push(replacement);
       player.hand.push(replacement);
+      logFlower(state, seat, flower, true);
     }
     record?.batches.push({ flowers, replacements });
   }
@@ -578,7 +596,7 @@ function logFlower(state, seat, tile, opening = false) {
     text: opening ? `${shortName(player.name)}补花，${tileName(tile)}，杠` : `${shortName(player.name)}摸到${tileName(tile)}，杠`
   });
 }
-function drawFor(state, seat, fromGang) {
+function drawFor(state, seat, fromGang, chiForbiddenTile = null, chiWasLastMeld = false) {
   if (!processOpening(state, seat).ok)
     return;
   const player = playerAt(state, seat);
@@ -603,7 +621,9 @@ function drawFor(state, seat, fromGang) {
       kind: "discard",
       seat,
       drawnTile: tile,
-      fromGang: gangDraw
+      fromGang: gangDraw,
+      chiForbiddenTile,
+      chiWasLastMeld
     };
     return;
   }
@@ -636,9 +656,15 @@ function claimOptionsFor(state, discardSeat, tile) {
           continue;
         if (a === state.flowerType || b === state.flowerType)
           continue;
-        if (player.hand.includes(a) && player.hand.includes(b)) {
-          chiCombos.push([a, b]);
-        }
+        if (!player.hand.includes(a) || !player.hand.includes(b))
+          continue;
+        const rest = [...player.hand];
+        rest.splice(rest.indexOf(a), 1);
+        rest.splice(rest.indexOf(b), 1);
+        const hasOtherDiscard = rest.some((t) => t !== tile && !isFlowerTile(state, t));
+        if (!hasOtherDiscard && player.melds.length !== 3)
+          continue;
+        chiCombos.push([a, b]);
       }
     }
     if (canPeng || canGang || chiCombos.length > 0) {
@@ -747,6 +773,9 @@ function doDiscard(state, seat, tile) {
   if (moDa && tile !== awaiting.drawnTile) {
     throw new Error("飘中只能摸打：打出刚摸到的牌");
   }
+  if (chiDiscardForbidden(state, seat) === tile) {
+    throw new Error(`刚吃进${tileName(tile)}，不能马上打同名的${tileName(tile)}，换一张打（做大吊听牌除外）`);
+  }
   ensureGenQuan(state);
   player.hand.splice(idx, 1);
   player.discards.push(tile);
@@ -842,7 +871,9 @@ function applyClaim(state, discardSeat, tile, seat, response) {
       seat,
       drawnTile: null,
       fromGang: false,
-      afterClaim: true
+      afterClaim: true,
+      chiForbiddenTile: tile,
+      chiWasLastMeld: claimant.melds.length === 4
     };
   } else if (response.claim === "peng") {
     takeFromHand(tile);
@@ -980,7 +1011,7 @@ function doSelfGang(state, seat, tile) {
       text: `${shortName(player.name)}补杠${tileName(tile)}`
     });
   }
-  drawFor(state, seat, true);
+  drawFor(state, seat, true, awaiting.chiForbiddenTile ?? null, awaiting.chiWasLastMeld ?? false);
 }
 function doSelfHu(state, seat) {
   const awaiting = state.awaiting;
@@ -1135,9 +1166,13 @@ function botChooseDiscard(state, seat) {
     if (isBaotou(rest, meldCount, caishen, state.flowerType))
       return caishen;
   }
-  const candidates = [...new Set(hand.filter((t) => t !== caishen))];
-  if (candidates.length === 0)
-    return hand[0];
+  const forbidden = chiDiscardForbidden(state, seat);
+  const candidates = [
+    ...new Set(hand.filter((t) => t !== caishen && t !== forbidden))
+  ];
+  if (candidates.length === 0) {
+    return hand.find((t) => t !== forbidden) ?? hand[0];
+  }
   const byUsefulness = [...candidates].sort((a, b) => tileUsefulness(hand, a, caishen) - tileUsefulness(hand, b, caishen));
   let bestTenpai = null;
   for (const tile of byUsefulness.slice(0, 7)) {
@@ -1172,13 +1207,7 @@ function botClaimDecision(state, option, tile) {
   const caishen = state.caishen;
   const genQuan = state.genQuan;
   if (genQuan?.alive && genQuan.tile !== null && tile === genQuan.tile) {
-    const shangjiaSeat = (state.dealerSeat + 3) % 4;
-    const canStillFollow = player.hand.includes(genQuan.tile) || option.seat === shangjiaSeat && player.hand.includes(caishen);
-    if (option.chiCombos.length > 0 && canStillFollow) {
-      return { claim: "chi", chiTiles: option.chiCombos[0] };
-    }
-    if (option.canPeng || option.canGang)
-      return { claim: "pass" };
+    return { claim: "pass" };
   }
   if (option.canGang)
     return { claim: "gang" };
@@ -1199,7 +1228,8 @@ function botClaimDecision(state, option, tile) {
       ...player.melds,
       { type: "chi", tiles: [...combo, tile], fromSeat: null }
     ];
-    for (const discard of new Set(rest.filter((t) => t !== caishen))) {
+    const discardable = rest.filter((t) => t !== caishen && (t !== tile || player.melds.length === 3));
+    for (const discard of new Set(discardable)) {
       const after = [...rest];
       after.splice(after.indexOf(discard), 1);
       const tenpai = PLAYABLE_TYPES.some((t) => t !== state.flowerType && canHuNow([...after, t], meldsAfter, caishen, state.flowerType, t));
@@ -1228,7 +1258,7 @@ function botDiscardTurn(state, seat) {
     return;
   }
   const followTile = genQuanFollowTile(state, seat);
-  if (followTile) {
+  if (followTile && followTile !== chiDiscardForbidden(state, seat)) {
     doDiscard(state, seat, followTile);
     return;
   }
@@ -1296,10 +1326,10 @@ function myPlayer(state, key) {
   return state.players.find((p) => p.key === key) ?? null;
 }
 function requirePlayer(state, key) {
-  const p = myPlayer(state, key);
-  if (!p)
+  const player = myPlayer(state, key);
+  if (!player)
     throw new Error("你不在这个房间里");
-  return p;
+  return player;
 }
 function buildView(state, key) {
   const me = myPlayer(state, key);
@@ -1307,9 +1337,7 @@ function buildView(state, key) {
   const awaiting = state.awaiting;
   const revealHands = state.phase === "roundEnd";
   let myClaim = null;
-  let claimWaitingSeats = [];
   if (awaiting?.kind === "claim") {
-    claimWaitingSeats = awaiting.options.filter((o) => !awaiting.responses[String(o.seat)]).map((o) => o.seat);
     const mine = awaiting.options.find((o) => o.seat === mySeat);
     if (mine && mySeat !== null && !awaiting.responses[String(mySeat)]) {
       myClaim = {
@@ -1381,6 +1409,7 @@ function buildView(state, key) {
     awaitingKind: awaiting?.kind ?? null,
     awaitingSeat: awaiting?.kind === "discard" ? awaiting.seat : null,
     drawnTile: myDiscardTurn && awaiting?.kind === "discard" ? awaiting.drawnTile : null,
+    myForbiddenDiscard: myDiscardTurn && mySeat !== null ? chiDiscardForbidden(state, mySeat) : null,
     myHu,
     myWaits,
     myBaotou,
@@ -1389,7 +1418,6 @@ function buildView(state, key) {
     claimTile: awaiting?.kind === "claim" ? awaiting.tile : null,
     claimFromSeat: awaiting?.kind === "claim" ? awaiting.discardSeat : null,
     myClaim,
-    claimWaitingSeats,
     piao: state.piao,
     genQuan: state.phase === "playing" && state.genQuan?.alive ? {
       tile: state.genQuan.tile,
@@ -1407,7 +1435,8 @@ function buildView(state, key) {
       action: event.action ?? null,
       text: event.text,
       dice: event.dice ?? null,
-      doubleSeat: event.doubleSeat ?? null
+      doubleSeat: event.doubleSeat ?? null,
+      wall: event.wall ?? null
     })),
     discardHistory: state.discardHistory ?? state.players.flatMap((p) => p.seat === null ? [] : p.discards.map((tile) => ({ seat: p.seat, tile, claimedBy: null }))),
     opening: (state.opening ?? []).map((record) => {
