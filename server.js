@@ -478,6 +478,7 @@ function computeScore(state, seat, fromGang, drawnTile) {
   return { breakdown: lines, perPayer, jieHu };
 }
 function startRound(state) {
+  state.readyKeys = [];
   state.phase = "playing";
   state.result = null;
   state.piao = null;
@@ -587,6 +588,7 @@ function logBuhua(state, seat, flowers) {
 }
 function endLiuJu(state) {
   state.phase = "roundEnd";
+  state.readyKeys = [];
   state.awaiting = null;
   state.result = {
     liuJu: true,
@@ -612,6 +614,7 @@ function doHu(state, seat, fromGang, drawnTile) {
       playerAt(state, s).score -= perPayer;
   }
   state.phase = "roundEnd";
+  state.readyKeys = [];
   state.awaiting = null;
   state.result = {
     liuJu: false,
@@ -1548,6 +1551,7 @@ function buildView(state, key) {
       melds: p.melds.map((meld) => meld.type === "angang" && !revealHands && p.key !== key ? { ...meld, tiles: meld.tiles.map(() => "?") } : meld),
       flowers: p.flowers,
       discards: p.discards,
+      ready: p.isBot || p.auto || (state.readyKeys ?? []).includes(p.key),
       dice: p.dice,
       rollSeq: p.rollSeq ?? null
     })),
@@ -1758,7 +1762,18 @@ function dispatch(store, profiles, key, action, args) {
     case "nextRound":
       mutate(store, cleanCode(args.code), (state) => {
         requirePlayer(state, key);
-        nextRound(state);
+        if (state.phase !== "roundEnd")
+          throw new Error("这一局还没结束");
+        state.readyKeys = state.readyKeys ?? [];
+        if (!state.readyKeys.includes(key))
+          state.readyKeys.push(key);
+        const humans = state.players.filter((p) => !p.isBot && !p.auto && p.key);
+        if (humans.every((p) => state.readyKeys.includes(p.key))) {
+          state.readyKeys = [];
+          nextRound(state);
+        } else {
+          log(state, "已准备，等其他人准备好开下一局");
+        }
       });
       return ok;
     case "restartGame":
