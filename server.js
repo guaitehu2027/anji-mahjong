@@ -1757,6 +1757,101 @@ try {
 } catch (e) {
   console.error("恢复头像数据失败，从空开始", e);
 }
+var PLAYERS_FILE = join2(BASE_DIR2, "players.json");
+var playerRegistry = new Map;
+try {
+  if (existsSync(PLAYERS_FILE)) {
+    const raw = JSON.parse(readFileSync(PLAYERS_FILE, "utf8"));
+    for (const [k, v] of Object.entries(raw)) {
+      if (v && typeof v === "object")
+        playerRegistry.set(k, {
+          name: typeof v.name === "string" ? v.name : null,
+          avatarKey: typeof v.avatarKey === "string" ? v.avatarKey : null,
+          firstSeen: Number(v.firstSeen) || 0,
+          lastSeen: Number(v.lastSeen) || 0,
+          games: Number(v.games) || 0
+        });
+    }
+    console.log(`已恢复 ${playerRegistry.size} 位玩过的人`);
+  }
+} catch (e) {
+  console.error("恢复玩家名单失败，从空开始", e);
+}
+var lastPlayersSave = 0;
+function savePlayers() {
+  lastPlayersSave = Date.now();
+  try {
+    writeFileSync2(PLAYERS_FILE, JSON.stringify(Object.fromEntries(playerRegistry)));
+  } catch (e) {
+    console.error("保存玩家名单失败", e);
+  }
+}
+function touchPlayer(key, info = {}) {
+  if (!key || typeof key !== "string")
+    return;
+  const now = Date.now();
+  let rec = playerRegistry.get(key);
+  let important = false;
+  if (!rec) {
+    rec = { name: null, avatarKey: null, firstSeen: now, lastSeen: now, games: 0 };
+    playerRegistry.set(key, rec);
+    important = true;
+  }
+  if (info.name && rec.name !== info.name) {
+    rec.name = info.name;
+    important = true;
+  }
+  if ("avatarKey" in info && rec.avatarKey !== (info.avatarKey ?? null)) {
+    rec.avatarKey = info.avatarKey ?? null;
+    important = true;
+  }
+  if (info.games) {
+    rec.games = (rec.games || 0) + info.games;
+    important = true;
+  }
+  if (!rec.firstSeen)
+    rec.firstSeen = now;
+  const stale = now - (rec.lastSeen || 0) > 60000;
+  rec.lastSeen = now;
+  if (important)
+    savePlayers();
+  else if (stale && now - lastPlayersSave > 30000)
+    savePlayers();
+}
+(function seedPlayersFromRooms() {
+  let seeded = false;
+  for (const state of store.values()) {
+    for (const p of state.players ?? []) {
+      if (!p || p.isBot || !p.key)
+        continue;
+      const games = state.phase === "playing" || state.phase === "roundEnd" ? state.round || 0 : 0;
+      const rec = playerRegistry.get(p.key);
+      if (!rec) {
+        playerRegistry.set(p.key, {
+          name: p.name ?? null,
+          avatarKey: p.avatarKey ?? profiles.get(p.key) ?? null,
+          firstSeen: 0,
+          lastSeen: 0,
+          games
+        });
+        seeded = true;
+      } else {
+        if (p.name && rec.name !== p.name) { rec.name = p.name; seeded = true; }
+        const av = p.avatarKey ?? profiles.get(p.key) ?? null;
+        if (av && rec.avatarKey !== av) { rec.avatarKey = av; seeded = true; }
+        if (games > (rec.games || 0)) { rec.games = games; seeded = true; }
+      }
+    }
+  }
+  for (const [k, av] of profiles.entries()) {
+    if (!playerRegistry.has(k)) {
+      playerRegistry.set(k, { name: null, avatarKey: av ?? null, firstSeen: 0, lastSeen: 0, games: 0 });
+      seeded = true;
+    }
+  }
+  if (seeded)
+    savePlayers();
+})();
 var INITIAL_GATE = { salt: "bf97edf2ad621bda357788af90196b84", passwordHash: "7f837267bd5a3a1356b6c735d52d63e4f5391b78d7fbb1163c1e8ba082d60d47", iterations: 120000, adminSalt: "ff0031cc156f6aa9a039dedfbc356fac", adminHash: "2ffa84a0f1b368fa1f51c7829b4bb398175159ceddc67b731ff527fac91b8370", adminIterations: 120000 };
 var GATE_MAX_FAILURES = 10;
 var GATE_LOCK_MS = 120000;
@@ -1891,8 +1986,52 @@ function handleAction(key, action, args) {
     saveGate();
     return { ok: true, token: gateTokenFor(), message: null };
   }
+  if (action === "listPlayers") {
+    try {
+      requireGate(args?.gateToken);
+    } catch (e) {
+      return { ok: false, players: [], message: e.message };
+    }
+    const adminPassword = typedPassword(args?.adminPassword);
+    if (!adminPassword)
+      return { ok: false, players: [], message: "先输入管理密码" };
+    const adminError = verifyGatePassword(adminPassword, gate.adminSalt, gate.adminHash, gate.adminIterations, "管理密码不对，只有房主本人能看");
+    if (adminError)
+      return { ok: false, players: [], message: adminError };
+    const players = [...playerRegistry.values()].map((r) => ({
+      name: r.name || "还没填昵称",
+      avatarUrl: avatarUrlFor(r.avatarKey ?? null),
+      firstSeen: r.firstSeen || 0,
+      lastSeen: r.lastSeen || 0,
+      games: r.games || 0
+    })).sort((a, b) => b.lastSeen - a.lastSeen || b.games - a.games);
+    return { ok: true, players, message: null };
+  }
   requireGate(args?.gateToken);
-  return dispatch(store, profiles, key, action, args);
+  const beforeRooms = new Map([...store.entries()].map(([code, s]) => [code, { phase: s.phase, round: s.round }]));
+  const result = dispatch(store, profiles, key, action, args);
+  if (action === "createRoom" || action === "joinRoom") {
+    touchPlayer(key, { name: String(args?.name ?? "").trim() || null, avatarKey: profiles.get(key) ?? null });
+  } else if (action === "setAvatar" || action === "clearAvatar") {
+    touchPlayer(key, { avatarKey: profiles.get(key) ?? null });
+  } else if (args?.code && store.has(String(args.code).trim())) {
+    const me = store.get(String(args.code).trim()).players.find((p) => p.key === key);
+    if (me)
+      touchPlayer(key, { name: me.name, avatarKey: me.avatarKey ?? profiles.get(key) ?? null });
+  } else if ((action === "myRooms" || action === "getMyAvatar") && playerRegistry.has(key)) {
+    touchPlayer(key, {});
+  }
+  for (const [code, s] of store.entries()) {
+    const b = beforeRooms.get(code);
+    const started = s.phase === "playing" && (!b || b.phase !== "playing" || b.round !== s.round);
+    if (started) {
+      for (const p of s.players) {
+        if (!p.isBot && p.key)
+          touchPlayer(p.key, { name: p.name, avatarKey: p.avatarKey ?? null, games: 1 });
+      }
+    }
+  }
+  return result;
 }
 var saveTimer = null;
 function scheduleSave() {
@@ -1951,7 +2090,8 @@ var server = createServer((req, res) => {
           "getMyAvatar",
           "checkGate",
           "unlockGate",
-          "changeGatePassword"
+          "changeGatePassword",
+          "listPlayers"
         ].includes(action))
           scheduleSave();
         res.end(JSON.stringify({ data: result }));
@@ -1968,6 +2108,7 @@ var server = createServer((req, res) => {
     "rooms.json",
     "profiles.json",
     "gate.json",
+    "players.json",
     "server.js",
     "package.json",
     "Dockerfile"
