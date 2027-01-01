@@ -3,7 +3,7 @@ import { createServer } from "node:http";
 import { readFileSync, writeFileSync as writeFileSync2, existsSync } from "node:fs";
 import { join as join2, extname, normalize, dirname as dirname2 } from "node:path";
 import { fileURLToPath as fileURLToPath2 } from "node:url";
-import { randomUUID as randomUUID2 } from "node:crypto";
+import { createHmac, pbkdf2Sync, randomBytes, randomUUID as randomUUID2, timingSafeEqual } from "node:crypto";
 
 // engine.ts
 var WIND_NAMES = ["东", "南", "西", "北"];
@@ -1715,6 +1715,7 @@ var BASE_DIR2 = dirname2(fileURLToPath2(import.meta.url));
 var PUBLIC_DIR = BASE_DIR2;
 var DATA_FILE = join2(BASE_DIR2, "rooms.json");
 var PROFILES_FILE = join2(BASE_DIR2, "profiles.json");
+var GATE_FILE = join2(BASE_DIR2, "gate.json");
 var store = new Map;
 try {
   if (existsSync(DATA_FILE)) {
@@ -1737,6 +1738,143 @@ try {
   }
 } catch (e) {
   console.error("恢复头像数据失败，从空开始", e);
+}
+var INITIAL_GATE = { salt: "bf97edf2ad621bda357788af90196b84", passwordHash: "7f837267bd5a3a1356b6c735d52d63e4f5391b78d7fbb1163c1e8ba082d60d47", iterations: 120000, adminSalt: "ff0031cc156f6aa9a039dedfbc356fac", adminHash: "2ffa84a0f1b368fa1f51c7829b4bb398175159ceddc67b731ff527fac91b8370", adminIterations: 120000 };
+var GATE_MAX_FAILURES = 10;
+var GATE_LOCK_MS = 120000;
+function validGateRow(v) {
+  const hex = (s, n) => typeof s === "string" && s.length === n && /^[0-9a-f]+$/.test(s);
+  return !!v && hex(v.salt, 32) && hex(v.passwordHash, 64) && hex(v.adminSalt, 32) && hex(v.adminHash, 64) && Number.isInteger(v.iterations) && v.iterations > 0 && Number.isInteger(v.adminIterations) && v.adminIterations > 0 && Number.isInteger(v.version) && v.version >= 1 && Number.isInteger(v.failedAttempts) && v.failedAttempts >= 0 && (v.lockedUntil === null || typeof v.lockedUntil === "number");
+}
+var gate = (() => {
+  try {
+    if (existsSync(GATE_FILE)) {
+      const raw = JSON.parse(readFileSync(GATE_FILE, "utf8"));
+      if (validGateRow(raw))
+        return raw;
+      console.error("进门密码数据不对，从初始密码开始");
+    }
+  } catch (e) {
+    console.error("恢复进门密码失败，从初始密码开始", e);
+  }
+  return { ...INITIAL_GATE, version: 1, failedAttempts: 0, lockedUntil: null };
+})();
+function saveGate() {
+  try {
+    writeFileSync2(GATE_FILE, JSON.stringify(gate));
+  } catch (e) {
+    console.error("保存进门密码失败", e);
+  }
+}
+if (!existsSync(GATE_FILE))
+  saveGate();
+function hashGatePassword(password, saltHex, iterations) {
+  return pbkdf2Sync(password, Buffer.from(saltHex, "hex"), iterations, 32, "sha256").toString("hex");
+}
+function gateTokenFor() {
+  return createHmac("sha256", Buffer.from(gate.passwordHash, "hex")).update(`anji-mahjong-gate:v${gate.version}`).digest("hex");
+}
+function timingSafeEqualHex(a, b) {
+  const ba = Buffer.from(a), bb = Buffer.from(b);
+  return ba.length === bb.length && timingSafeEqual(ba, bb);
+}
+function gateLockSeconds() {
+  if (!gate.lockedUntil)
+    return 0;
+  return Math.max(0, Math.ceil((gate.lockedUntil - Date.now()) / 1000));
+}
+function verifyGatePassword(password, salt, expectedHash, iterations, wrongMessage) {
+  const locked = gateLockSeconds();
+  if (locked > 0)
+    return `试错太多次了，等 ${locked} 秒再试`;
+  const hash = hashGatePassword(password, salt, iterations);
+  if (timingSafeEqualHex(hash, expectedHash)) {
+    if (gate.failedAttempts !== 0 || gate.lockedUntil !== null) {
+      gate.failedAttempts = 0;
+      gate.lockedUntil = null;
+      saveGate();
+    }
+    return null;
+  }
+  gate.failedAttempts += 1;
+  if (gate.failedAttempts >= GATE_MAX_FAILURES) {
+    gate.failedAttempts = 0;
+    gate.lockedUntil = Date.now() + GATE_LOCK_MS;
+    saveGate();
+    return `试错太多次了，等 ${GATE_LOCK_MS / 1000} 秒再试`;
+  }
+  saveGate();
+  return wrongMessage;
+}
+function requireGate(token) {
+  if (!token || typeof token !== "string")
+    throw new Error("请先输入进门密码");
+  if (!timingSafeEqualHex(token, gateTokenFor())) {
+    throw new Error("进门密码已更换，请重新输入密码");
+  }
+}
+var gateFail = (message) => ({ ok: false, token: null, message });
+function typedPassword(v) {
+  return typeof v === "string" && v.length >= 1 && v.length <= 64 ? v : null;
+}
+function handleAction(key, action, args) {
+  if (action === "checkGate") {
+    const token = args?.token;
+    return { ok: typeof token === "string" && token.length <= 128 && timingSafeEqualHex(token, gateTokenFor()) };
+  }
+  if (action === "unlockGate") {
+    const password = typedPassword(args?.password);
+    if (!password)
+      return gateFail("先输入密码");
+    const error = verifyGatePassword(password, gate.salt, gate.passwordHash, gate.iterations, "密码不对，再想想");
+    if (error)
+      return gateFail(error);
+    return { ok: true, token: gateTokenFor(), message: null };
+  }
+  if (action === "changeGatePassword") {
+    const oldPassword = typedPassword(args?.oldPassword);
+    if (!oldPassword)
+      return gateFail("先输入旧密码");
+    const adminPassword = typedPassword(args?.adminPassword);
+    if (!adminPassword)
+      return gateFail("先输入管理密码");
+    const newPassword = args?.newPassword;
+    if (typeof newPassword !== "string" || newPassword.length < 4) {
+      return gateFail("新密码至少 4 位");
+    }
+    if (newPassword.length > 32)
+      return gateFail("新密码太长了，最多 32 位");
+    const newAdminPassword = args?.newAdminPassword;
+    if (newAdminPassword !== undefined && newAdminPassword !== null) {
+      if (typeof newAdminPassword !== "string" || newAdminPassword.length < 4) {
+        return gateFail("新管理密码至少 4 位");
+      }
+      if (newAdminPassword.length > 32) {
+        return gateFail("新管理密码太长了，最多 32 位");
+      }
+    }
+    const error = verifyGatePassword(oldPassword, gate.salt, gate.passwordHash, gate.iterations, "旧密码不对，再想想");
+    if (error)
+      return gateFail(error);
+    const adminError = verifyGatePassword(adminPassword, gate.adminSalt, gate.adminHash, gate.adminIterations, "管理密码不对，只有房主本人能改密码");
+    if (adminError)
+      return gateFail(adminError);
+    gate.salt = randomBytes(16).toString("hex");
+    gate.iterations = INITIAL_GATE.iterations;
+    gate.passwordHash = hashGatePassword(newPassword, gate.salt, gate.iterations);
+    if (newAdminPassword) {
+      gate.adminSalt = randomBytes(16).toString("hex");
+      gate.adminIterations = INITIAL_GATE.adminIterations;
+      gate.adminHash = hashGatePassword(newAdminPassword, gate.adminSalt, gate.adminIterations);
+    }
+    gate.version += 1;
+    gate.failedAttempts = 0;
+    gate.lockedUntil = null;
+    saveGate();
+    return { ok: true, token: gateTokenFor(), message: null };
+  }
+  requireGate(args?.gateToken);
+  return dispatch(store, profiles, key, action, args);
 }
 var saveTimer = null;
 function scheduleSave() {
@@ -1788,8 +1926,15 @@ var server = createServer((req, res) => {
       res.setHeader("Content-Type", "application/json; charset=utf-8");
       try {
         const { action, args } = JSON.parse(body || "{}");
-        const result = dispatch(store, profiles, key, String(action), args ?? {});
-        if (action !== "getRoom" && action !== "myRooms" && action !== "getMyAvatar")
+        const result = handleAction(key, String(action), args ?? {});
+        if (![
+          "getRoom",
+          "myRooms",
+          "getMyAvatar",
+          "checkGate",
+          "unlockGate",
+          "changeGatePassword"
+        ].includes(action))
           scheduleSave();
         res.end(JSON.stringify({ data: result }));
       } catch (e) {
@@ -1804,6 +1949,7 @@ var server = createServer((req, res) => {
   const blocked = [
     "rooms.json",
     "profiles.json",
+    "gate.json",
     "server.js",
     "package.json",
     "Dockerfile"
