@@ -56,8 +56,13 @@ var SORT_ORDER = (tile) => {
     return 110 + dragonIdx;
   return 120 + Number(tile[1] ?? 0);
 };
-function sortHand(hand) {
-  return [...hand].sort((a, b) => SORT_ORDER(a) - SORT_ORDER(b));
+function sortHand(hand, caishen) {
+  return [...hand].sort((a, b) => {
+    const aCai = caishen != null && a === caishen ? 1 : 0;
+    const bCai = caishen != null && b === caishen ? 1 : 0;
+    if (aCai !== bCai) return aCai - bCai;
+    return SORT_ORDER(a) - SORT_ORDER(b);
+  });
 }
 function buildWall() {
   const wall = [];
@@ -508,7 +513,7 @@ function startRound(state) {
     for (let i = 0;i < count; i++) {
       playerAt(state, seat).hand.push(state.wall.shift());
     }
-    playerAt(state, seat).hand = sortHand(playerAt(state, seat).hand);
+    playerAt(state, seat).hand = sortHand(playerAt(state, seat).hand, state.caishen);
   }
   state.opening = [];
   for (let offset = 0;offset < 4; offset++) {
@@ -568,7 +573,7 @@ function processOpening(state, seat) {
   }
   if (allFlowers.length > 0)
     logBuhua(state, seat, allFlowers);
-  player.hand = sortHand(player.hand);
+  player.hand = sortHand(player.hand, state.caishen);
   markSiCaiShen(state, seat);
   player.openingDone = true;
   if (record)
@@ -622,7 +627,7 @@ function doHu(state, seat, fromGang, drawnTile) {
     jieHu,
     breakdown,
     perPayer,
-    winningHand: sortHand(player.hand)
+    winningHand: sortHand(player.hand, state.caishen)
   };
   const detail = breakdown.map((l) => `${l.label} ${l.points}`).join(" + ");
   log(state, `${player.name}${jieHu ? "截胡" : "自摸胡牌"}！${detail}，每家给 ${perPayer} 分`, {
@@ -676,7 +681,7 @@ function drawTileFor(state, seat, replacementStart, gangDrawStart, chiForbiddenT
       gangDraw = true;
       continue;
     }
-    player.hand = sortHand([...player.hand, tile]);
+    player.hand = sortHand([...player.hand, tile], state.caishen);
     markSiCaiShen(state, seat);
     state.turnSeat = seat;
     state.awaiting = {
