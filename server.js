@@ -1,9 +1,9 @@
 // server.ts
 import { createServer } from "node:http";
-import { readFileSync, writeFileSync, existsSync } from "node:fs";
-import { join, extname, normalize, dirname } from "node:path";
-import { fileURLToPath } from "node:url";
-import { randomUUID } from "node:crypto";
+import { readFileSync, writeFileSync as writeFileSync2, existsSync } from "node:fs";
+import { join as join2, extname, normalize, dirname as dirname2 } from "node:path";
+import { fileURLToPath as fileURLToPath2 } from "node:url";
+import { randomUUID as randomUUID2 } from "node:crypto";
 
 // engine.ts
 var WIND_NAMES = ["东", "南", "西", "北"];
@@ -131,12 +131,12 @@ function playerAt(state, seat) {
     throw new Error("座位不存在");
   return player;
 }
-function newRoom(code, hostKey, hostName) {
+function newRoom(code, hostKey, hostName, hostAvatarKey = null) {
   return {
     phase: "lobby",
     code,
     hostKey,
-    players: [makePlayer(hostKey, hostName, false)],
+    players: [makePlayer(hostKey, hostName, false, hostAvatarKey)],
     round: 0,
     dealerSeat: 0,
     wall: [],
@@ -157,11 +157,12 @@ function newRoom(code, hostKey, hostName) {
     genQuan: null
   };
 }
-function makePlayer(key, name, isBot) {
+function makePlayer(key, name, isBot, avatarKey = null) {
   return {
     key,
     name,
     isBot,
+    avatarKey,
     auto: false,
     seat: null,
     score: 0,
@@ -1322,6 +1323,61 @@ function advance(state) {
 }
 
 // game.ts
+import { writeFileSync, unlinkSync } from "node:fs";
+import { join, dirname } from "node:path";
+import { fileURLToPath } from "node:url";
+import { createHash, randomUUID } from "node:crypto";
+var BASE_DIR = dirname(fileURLToPath(import.meta.url));
+var AVATAR_FILE_RE = /^avatar-[a-f0-9]{32}-\d+-[a-f0-9]{8}\.(jpg|png|webp)$/;
+function avatarUrlFor(avatarKey) {
+  return avatarKey && AVATAR_FILE_RE.test(avatarKey) ? `./${avatarKey}` : null;
+}
+var AVATAR_TYPES = {
+  "image/jpeg": {
+    ext: "jpg",
+    magic: (b) => b[0] === 255 && b[1] === 216 && b[2] === 255
+  },
+  "image/png": {
+    ext: "png",
+    magic: (b) => b[0] === 137 && b[1] === 80 && b[2] === 78 && b[3] === 71
+  },
+  "image/webp": {
+    ext: "webp",
+    magic: (b) => b[0] === 82 && b[1] === 73 && b[2] === 70 && b[3] === 70 && b[8] === 87 && b[9] === 69 && b[10] === 66 && b[11] === 80
+  }
+};
+function saveAvatarImage(key, dataBase64, mimeType) {
+  const type = AVATAR_TYPES[mimeType];
+  if (!type || !dataBase64 || dataBase64.length > 2800000) {
+    throw new Error("这张图格式不支持，换一张试试");
+  }
+  const bytes = Buffer.from(dataBase64, "base64");
+  if (bytes.length === 0 || bytes.length > 2000000 || !type.magic(bytes)) {
+    throw new Error("这张图没读出来，换一张试试");
+  }
+  const hash = createHash("sha256").update(key).digest("hex").slice(0, 32);
+  const fileName = `avatar-${hash}-${Date.now()}-${randomUUID().slice(0, 8)}.${type.ext}`;
+  try {
+    writeFileSync(join(BASE_DIR, fileName), bytes);
+  } catch {
+    throw new Error("头像没存上，再试一次");
+  }
+  return fileName;
+}
+function deleteAvatarImage(avatarKey) {
+  if (!AVATAR_FILE_RE.test(avatarKey))
+    return;
+  try {
+    unlinkSync(join(BASE_DIR, avatarKey));
+  } catch {}
+}
+function applyAvatarToRooms(store, key, avatarKey) {
+  for (const state of store.values()) {
+    const player = state.players.find((p) => p.key === key);
+    if (player)
+      player.avatarKey = avatarKey;
+  }
+}
 function myPlayer(state, key) {
   return state.players.find((p) => p.key === key) ?? null;
 }
@@ -1379,6 +1435,7 @@ function buildView(state, key) {
     }
   }
   const moDa = myDiscardTurn && state.piao !== null && state.piao.seat !== mySeat;
+  const avatarUrls = state.players.map((p) => avatarUrlFor(p.avatarKey ?? null));
   return {
     code: state.code,
     phase: state.phase,
@@ -1390,8 +1447,9 @@ function buildView(state, key) {
     caishen: state.caishen,
     flowerType: state.flowerType,
     wallCount: state.wall.length,
-    players: state.players.map((p) => ({
+    players: state.players.map((p, i) => ({
       name: p.name,
+      avatarUrl: avatarUrls[i] ?? null,
       isBot: p.isBot,
       auto: p.auto,
       isMe: p.key === key,
@@ -1477,7 +1535,7 @@ function cleanCode(c) {
     throw new Error("房间号是 6 位数字");
   return s;
 }
-function dispatch(store, key, action, args) {
+function dispatch(store, profiles, key, action, args) {
   switch (action) {
     case "createRoom": {
       const name = cleanName(args.name);
@@ -1485,7 +1543,7 @@ function dispatch(store, key, action, args) {
         const code = String(1e5 + Math.floor(Math.random() * 900000));
         if (store.has(code))
           continue;
-        store.set(code, newRoom(code, key, name));
+        store.set(code, newRoom(code, key, name, profiles.get(key) ?? null));
         return { code };
       }
       throw new Error("房间号生成失败，再试一次");
@@ -1494,13 +1552,16 @@ function dispatch(store, key, action, args) {
       const code = cleanCode(args.code);
       const name = cleanName(args.name);
       mutate(store, code, (state) => {
-        if (myPlayer(state, key))
+        const existing = myPlayer(state, key);
+        if (existing) {
+          existing.avatarKey = profiles.get(key) ?? null;
           return;
+        }
         if (state.phase !== "lobby")
           throw new Error("这局已经开始了，等下一局或换个房间");
         if (state.players.length >= 4)
           throw new Error("四个座位都满了，房主移走一个电脑后就能加入");
-        state.players.push(makePlayer(key, name, false));
+        state.players.push(makePlayer(key, name, false, profiles.get(key) ?? null));
         state.log.push(`${name} 加入了房间`);
       });
       return { code };
@@ -1521,6 +1582,25 @@ function dispatch(store, key, action, args) {
           break;
       }
       return { rooms };
+    }
+    case "getMyAvatar":
+      return { avatarUrl: avatarUrlFor(profiles.get(key) ?? null) };
+    case "setAvatar": {
+      const avatarKey = saveAvatarImage(key, String(args.dataBase64 ?? ""), String(args.mimeType ?? ""));
+      const oldKey = profiles.get(key) ?? null;
+      profiles.set(key, avatarKey);
+      applyAvatarToRooms(store, key, avatarKey);
+      if (oldKey && oldKey !== avatarKey)
+        deleteAvatarImage(oldKey);
+      return { avatarUrl: avatarUrlFor(avatarKey) };
+    }
+    case "clearAvatar": {
+      const oldKey = profiles.get(key) ?? null;
+      profiles.set(key, null);
+      applyAvatarToRooms(store, key, null);
+      if (oldKey)
+        deleteAvatarImage(oldKey);
+      return ok;
     }
     case "addBot": {
       const count = Math.min(3, Math.max(1, Number(args.count ?? 1) | 0));
@@ -1631,9 +1711,10 @@ function dispatch(store, key, action, args) {
 
 // server.ts
 var PORT = Number(process.env.PORT || 3000);
-var BASE_DIR = dirname(fileURLToPath(import.meta.url));
-var PUBLIC_DIR = BASE_DIR;
-var DATA_FILE = join(BASE_DIR, "rooms.json");
+var BASE_DIR2 = dirname2(fileURLToPath2(import.meta.url));
+var PUBLIC_DIR = BASE_DIR2;
+var DATA_FILE = join2(BASE_DIR2, "rooms.json");
+var PROFILES_FILE = join2(BASE_DIR2, "profiles.json");
 var store = new Map;
 try {
   if (existsSync(DATA_FILE)) {
@@ -1645,6 +1726,18 @@ try {
 } catch (e) {
   console.error("恢复房间数据失败，从空开始", e);
 }
+var profiles = new Map;
+try {
+  if (existsSync(PROFILES_FILE)) {
+    const raw = JSON.parse(readFileSync(PROFILES_FILE, "utf8"));
+    for (const [k, v] of Object.entries(raw)) {
+      profiles.set(k, typeof v === "string" ? v : null);
+    }
+    console.log(`已恢复 ${profiles.size} 个头像设置`);
+  }
+} catch (e) {
+  console.error("恢复头像数据失败，从空开始", e);
+}
 var saveTimer = null;
 function scheduleSave() {
   if (saveTimer)
@@ -1652,7 +1745,8 @@ function scheduleSave() {
   saveTimer = setTimeout(() => {
     saveTimer = null;
     try {
-      writeFileSync(DATA_FILE, JSON.stringify(Object.fromEntries(store)));
+      writeFileSync2(DATA_FILE, JSON.stringify(Object.fromEntries(store)));
+      writeFileSync2(PROFILES_FILE, JSON.stringify(Object.fromEntries(profiles)));
     } catch (e) {
       console.error("保存房间失败", e);
     }
@@ -1676,7 +1770,7 @@ function identity(req, res) {
   const m = cookie.match(/(?:^|;\s*)ajmj_id=([A-Za-z0-9-]+)/);
   if (m)
     return `web:${m[1]}`;
-  const id = randomUUID();
+  const id = randomUUID2();
   res.setHeader("Set-Cookie", `ajmj_id=${id}; Path=/; Max-Age=31536000; SameSite=Lax`);
   return `web:${id}`;
 }
@@ -1687,15 +1781,15 @@ var server = createServer((req, res) => {
     let body = "";
     req.on("data", (c) => {
       body += c;
-      if (body.length > 1e6)
+      if (body.length > 4000000)
         req.destroy();
     });
     req.on("end", () => {
       res.setHeader("Content-Type", "application/json; charset=utf-8");
       try {
         const { action, args } = JSON.parse(body || "{}");
-        const result = dispatch(store, key, String(action), args ?? {});
-        if (action !== "getRoom" && action !== "myRooms")
+        const result = dispatch(store, profiles, key, String(action), args ?? {});
+        if (action !== "getRoom" && action !== "myRooms" && action !== "getMyAvatar")
           scheduleSave();
         res.end(JSON.stringify({ data: result }));
       } catch (e) {
@@ -1705,9 +1799,23 @@ var server = createServer((req, res) => {
     return;
   }
   let path = url.pathname === "/" ? "/index.html" : url.pathname;
-  const file = normalize(join(PUBLIC_DIR, path));
+  const file = normalize(join2(PUBLIC_DIR, path));
+  const base = path.split("/").pop() || "";
+  const blocked = [
+    "rooms.json",
+    "profiles.json",
+    "server.js",
+    "package.json",
+    "Dockerfile"
+  ].includes(base);
+  if (blocked) {
+    res.statusCode = 404;
+    res.setHeader("Content-Type", "text/plain; charset=utf-8");
+    res.end("not found");
+    return;
+  }
   if (!file.startsWith(PUBLIC_DIR) || !existsSync(file)) {
-    const index = join(PUBLIC_DIR, "index.html");
+    const index = join2(PUBLIC_DIR, "index.html");
     res.setHeader("Content-Type", MIME[".html"]);
     res.end(readFileSync(index));
     return;
