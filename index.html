@@ -9,7 +9,7 @@
     <link rel="icon" href="data:," />
     <title>安吉麻将</title>
     
-  <link rel="stylesheet" crossorigin href="./index-live31.css"><script type="module" crossorigin src="./index-live32.js"></script></head>
+  <link rel="stylesheet" crossorigin href="./index-live31.css"><script type="module" crossorigin src="./index-live33.js"></script></head>
   <body>
     <div
       data-generated-space-root=""
@@ -27,6 +27,16 @@
 [aria-label^="下一局准备"] img{width:28px!important;height:28px!important}
 [aria-label="本局结算"]>div>div>div:nth-child(2)>button{margin-top:6px!important;padding-top:5px!important;padding-bottom:5px!important;font-size:13px!important;line-height:1.35!important}
 [aria-label="本局结算"] h2{font-size:20px!important}
+
+.mj-dealer-stage{position:fixed;inset:0;z-index:45;pointer-events:none}
+.mj-dealer-fly2{--sz:min(26vh,120px);position:absolute;left:50%;top:44%;width:var(--sz);height:var(--sz);margin-top:calc(var(--sz)/-2);margin-left:calc(var(--sz)/-2);display:flex;align-items:center;justify-content:center;border-radius:9999px;background:#c62f2f;color:#fff;font-weight:900;font-size:calc(var(--sz)*.6);line-height:1;box-shadow:0 0 0 4px #ffe9a8,0 18px 50px rgba(0,0,0,.55);animation:mj-dealer-fly2 1.95s cubic-bezier(.22,.9,.3,1) forwards;will-change:transform,opacity}
+@keyframes mj-dealer-fly2{0%{transform:translate(0,0) scale(.25) rotate(-14deg);opacity:0}18%{transform:translate(0,0) scale(1.15) rotate(3deg);opacity:1}30%{transform:translate(0,0) scale(1) rotate(0);opacity:1}45%{transform:translate(0,0) scale(1.05);opacity:1}78%{transform:translate(var(--dx,0px),var(--dy,0px)) scale(.16);opacity:1}86%{transform:translate(var(--dx,0px),var(--dy,0px)) scale(.22);opacity:1}100%{transform:translate(var(--dx,0px),var(--dy,0px)) scale(.16);opacity:0}}
+.mj-dealer-caption{position:absolute;left:50%;top:calc(44% + min(16vh,76px));transform:translateX(-50%);white-space:nowrap;font-size:min(4.5vh,22px);font-weight:700;color:#ffe9a8;text-shadow:0 2px 10px rgba(0,0,0,.65);animation:mj-dealer-cap 1.95s ease forwards}
+@keyframes mj-dealer-cap{0%{opacity:0;transform:translateX(-50%) translateY(8px)}18%,45%{opacity:1;transform:translateX(-50%) translateY(0)}65%,100%{opacity:0;transform:translateX(-50%) translateY(0)}}
+body.mj-dealer-flying .mj-dealer-badge{opacity:0}
+body.mj-dealer-flying.mj-dealer-landed .mj-dealer-badge{opacity:1;animation:mj-dealer-badge-pop .45s cubic-bezier(.2,1.6,.4,1)}
+@keyframes mj-dealer-badge-pop{0%{transform:scale(.4)}60%{transform:scale(1.7)}100%{transform:scale(1)}}
+@media (prefers-reduced-motion:reduce){.mj-dealer-fly2,.mj-dealer-caption{animation-duration:.75s}}
 </style>
   </body>
 </html>
