@@ -922,19 +922,18 @@ function doDiscard(state, seat, tile) {
     text: `${shortName(player.name)}打出${tileName(tile)}`
   });
   trackGenQuan(state, seat, tile);
-  const options = state.piao && state.piao.seat === seat ? [] : claimOptionsFor(state, seat, tile);
-  if (options.length === 0) {
-    drawFor(state, (seat + 1) % 4, false);
-    return;
-  }
+  const claimBlocked = state.piao && state.piao.seat === seat;
+  const options = claimBlocked ? [] : claimOptionsFor(state, seat, tile);
+  const nextSeat = (seat + 1) % 4;
   const pengOption = options.find((o) => o.canPeng || o.canGang);
-  const chiOption = options.find((o) => o.chiCombos.length > 0);
-  if (chiOption && !pengOption && openingPending(state, chiOption.seat)) {
-    if (!processOpening(state, chiOption.seat).ok)
+  // 开局补花顺序: 上家打牌, 下家还没补花时先补花, 补完再决定吃/碰/杠;
+  // 但对家/下家打的牌, 碰牌者(不是下家)先决定碰不碰, 他不碰才轮到下家补花。
+  if (!claimBlocked && openingPending(state, nextSeat) && !(pengOption && pengOption.seat !== nextSeat)) {
+    if (!processOpening(state, nextSeat).ok)
       return;
     const refreshed = claimOptionsFor(state, seat, tile);
     if (refreshed.length === 0) {
-      drawFor(state, (seat + 1) % 4, false);
+      drawFor(state, nextSeat, false);
       return;
     }
     state.awaiting = {
@@ -947,7 +946,11 @@ function doDiscard(state, seat, tile) {
     };
     return;
   }
-  const staged = chiOption !== undefined && pengOption !== undefined && openingPending(state, chiOption.seat);
+  if (options.length === 0) {
+    drawFor(state, nextSeat, false);
+    return;
+  }
+  const staged = pengOption !== undefined && pengOption.seat !== nextSeat && openingPending(state, nextSeat);
   state.awaiting = {
     kind: "claim",
     discardSeat: seat,
@@ -1066,16 +1069,17 @@ function resolveClaims(state) {
       applyClaim(state, discardSeat, tile, pengOption.seat, response);
       return true;
     }
-    const chiOption = options.find((o) => o.chiCombos.length > 0 && o.seat !== pengOption.seat);
-    if (!chiOption) {
-      drawFor(state, (discardSeat + 1) % 4, false);
+    // 碰牌者不碰: 轮到下家先补花, 补完再决定吃/碰/杠, 不能拿就摸牌。
+    const nextSeat = (discardSeat + 1) % 4;
+    if (pengOption.seat === nextSeat) {
+      drawFor(state, nextSeat, false);
       return true;
     }
-    if (!processOpening(state, chiOption.seat).ok)
+    if (!processOpening(state, nextSeat).ok)
       return true;
-    const refreshed = claimOptionsFor(state, discardSeat, tile).find((o) => o.seat === chiOption.seat);
+    const refreshed = claimOptionsFor(state, discardSeat, tile).find((o) => o.seat === nextSeat);
     if (!refreshed) {
-      drawFor(state, (discardSeat + 1) % 4, false);
+      drawFor(state, nextSeat, false);
       return true;
     }
     awaiting.options = [refreshed];
