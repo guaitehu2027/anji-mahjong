@@ -1,11 +1,18 @@
-// build40/src/server.ts
+// workspace/your_files/anji-mahjong-standalone/.src/build51/src/server.ts
 import { createServer } from "node:http";
 import { readFileSync, writeFileSync as writeFileSync2, existsSync } from "node:fs";
 import { join as join2, extname, normalize, dirname as dirname2 } from "node:path";
 import { fileURLToPath as fileURLToPath2 } from "node:url";
 import { createHmac, pbkdf2Sync, randomBytes, randomUUID as randomUUID2, timingSafeEqual } from "node:crypto";
 
-// build40/src/engine.ts
+// workspace/your_files/anji-mahjong-standalone/.src/build51/src/engine.ts
+function matchRounds(state) {
+  return state.maxRounds === 8 || state.maxRounds === 16 ? state.maxRounds : null;
+}
+function isFinalRound(state) {
+  const max = matchRounds(state);
+  return max !== null && state.round >= max;
+}
 var WIND_NAMES = ["东", "南", "西", "北"];
 var WINDS = ["E", "S", "W", "N"];
 var DRAGONS = ["Z", "F", "B"];
@@ -144,12 +151,14 @@ function markSiCaiShen(state, seat) {
     player.siCaiShen = true;
   }
 }
-function newRoom(code, hostKey, hostName, hostAvatarKey = null) {
+function newRoom(code, hostKey, hostName, hostAvatarKey = null, maxRounds = 8) {
   return {
     phase: "lobby",
     code,
     hostKey,
     players: [makePlayer(hostKey, hostName, false, hostAvatarKey)],
+    maxRounds: maxRounds === 16 || maxRounds === null ? maxRounds : 8,
+    liuJuCount: 0,
     round: 0,
     dealerSeat: 0,
     wall: [],
@@ -161,7 +170,9 @@ function newRoom(code, hostKey, hostName, hostAvatarKey = null) {
     lastDiscard: null,
     piao: null,
     result: null,
-    log: [`${hostName} 创建了房间`],
+    log: [
+      `${hostName} 创建了房间（${maxRounds === null ? "不限局数" : `共 ${maxRounds === 16 ? 16 : 8} 局`}）`
+    ],
     rollCounter: 0,
     events: [],
     eventSeq: 0,
@@ -184,7 +195,10 @@ function makePlayer(key, name, isBot, avatarKey = null) {
     flowers: [],
     discards: [],
     dice: null,
-    rollSeq: null
+    rollSeq: null,
+    huCount: 0,
+    bestRoundGain: 0,
+    roundStartScore: 0
   };
 }
 function splitWilds(hand, caishen) {
@@ -500,6 +514,9 @@ function computeScore(state, seat, fromGang, drawnTile) {
 function startRound(state) {
   state.phase = "playing";
   state.result = null;
+  for (const player of state.players) {
+    player.roundStartScore = player.score;
+  }
   state.piao = null;
   state.genQuan = {
     alive: true,
@@ -615,8 +632,24 @@ function resetReadyForSettlement(state) {
     player.ready = player.isBot || player.auto;
   }
 }
+function recordRoundEnd(state, winnerSeat, perPayer) {
+  if (winnerSeat === null) {
+    state.liuJuCount = (state.liuJuCount ?? 0) + 1;
+  } else {
+    const winner = playerAt(state, winnerSeat);
+    winner.huCount = (winner.huCount ?? 0) + 1;
+  }
+  for (let seat = 0;seat < 4; seat++) {
+    const player = playerAt(state, seat);
+    const gain = player.roundStartScore !== undefined ? player.score - player.roundStartScore : winnerSeat === null ? 0 : seat === winnerSeat ? perPayer * 3 : -perPayer;
+    if (gain > (player.bestRoundGain ?? 0)) {
+      player.bestRoundGain = gain;
+    }
+  }
+}
 function endLiuJu(state) {
   state.phase = "roundEnd";
+  recordRoundEnd(state, null, 0);
   resetReadyForSettlement(state);
   state.awaiting = null;
   state.result = {
@@ -643,6 +676,7 @@ function doHu(state, seat, fromGang, drawnTile) {
     else
       playerAt(state, s).score -= perPayer;
   }
+  recordRoundEnd(state, seat, perPayer);
   const winningTile = drawnTile ?? (state.awaiting?.kind === "discard" ? state.awaiting.openingDrawnTile ?? null : null);
   state.phase = "roundEnd";
   resetReadyForSettlement(state);
@@ -922,16 +956,25 @@ function doDiscard(state, seat, tile) {
     text: `${shortName(player.name)}打出${tileName(tile)}`
   });
   trackGenQuan(state, seat, tile);
-  const claimBlocked = state.piao && state.piao.seat === seat;
-  const options = claimBlocked ? [] : claimOptionsFor(state, seat, tile);
+  const options = state.piao && state.piao.seat === seat ? [] : claimOptionsFor(state, seat, tile);
   const nextSeat = (seat + 1) % 4;
   const pengOption = options.find((o) => o.canPeng || o.canGang);
-  // 开局补花顺序: 上家打牌, 下家还没补花时先补花, 补完再决定吃/碰/杠;
-  // 但对家/下家打的牌, 碰牌者(不是下家)先决定碰不碰, 他不碰才轮到下家补花。
-  if (!claimBlocked && openingPending(state, nextSeat) && !(pengOption && pengOption.seat !== nextSeat)) {
+  if (pengOption && pengOption.seat !== nextSeat) {
+    const staged = openingPending(state, nextSeat);
+    state.awaiting = {
+      kind: "claim",
+      discardSeat: seat,
+      tile,
+      options,
+      responses: {},
+      ...staged ? { stage: "peng" } : {}
+    };
+    return;
+  }
+  if (openingPending(state, nextSeat)) {
     if (!processOpening(state, nextSeat).ok)
       return;
-    const refreshed = claimOptionsFor(state, seat, tile);
+    const refreshed = (state.piao && state.piao.seat === seat ? [] : claimOptionsFor(state, seat, tile)).filter((o) => o.seat === nextSeat);
     if (refreshed.length === 0) {
       drawFor(state, nextSeat, false);
       return;
@@ -942,7 +985,7 @@ function doDiscard(state, seat, tile) {
       tile,
       options: refreshed,
       responses: {},
-      stage: "chi"
+      stage: "buhua"
     };
     return;
   }
@@ -950,19 +993,21 @@ function doDiscard(state, seat, tile) {
     drawFor(state, nextSeat, false);
     return;
   }
-  const staged = pengOption !== undefined && pengOption.seat !== nextSeat && openingPending(state, nextSeat);
   state.awaiting = {
     kind: "claim",
     discardSeat: seat,
     tile,
     options,
-    responses: {},
-    ...staged ? { stage: "peng" } : {}
+    responses: {}
   };
 }
 function applyClaim(state, discardSeat, tile, seat, response) {
   const discarder = playerAt(state, discardSeat);
   const claimant = playerAt(state, seat);
+  if (state.genQuan?.alive) {
+    state.genQuan.alive = false;
+    state.genQuan.tile = null;
+  }
   markSiCaiShen(state, seat);
   const discardIdx = discarder.discards.lastIndexOf(tile);
   if (discardIdx >= 0)
@@ -1069,7 +1114,6 @@ function resolveClaims(state) {
       applyClaim(state, discardSeat, tile, pengOption.seat, response);
       return true;
     }
-    // 碰牌者不碰: 轮到下家先补花, 补完再决定吃/碰/杠, 不能拿就摸牌。
     const nextSeat = (discardSeat + 1) % 4;
     if (pengOption.seat === nextSeat) {
       drawFor(state, nextSeat, false);
@@ -1084,7 +1128,7 @@ function resolveClaims(state) {
     }
     awaiting.options = [refreshed];
     awaiting.responses = {};
-    awaiting.stage = "chi";
+    awaiting.stage = "buhua";
     return true;
   }
   if (!options.every((o) => responses[String(o.seat)]))
@@ -1117,14 +1161,13 @@ function respondClaim(state, seat, response) {
       if (!processOpening(state, seat).ok)
         return;
       const refreshed = claimOptionsFor(state, awaiting.discardSeat, awaiting.tile).find((o) => o.seat === seat);
-      const chiCombos = refreshed?.chiCombos ?? [];
-      if (chiCombos.length === 0) {
+      if (!refreshed) {
         drawFor(state, (awaiting.discardSeat + 1) % 4, false);
         return;
       }
-      awaiting.options = [{ seat, canPeng: false, canGang: false, chiCombos }];
+      awaiting.options = [refreshed];
       awaiting.responses = {};
-      awaiting.stage = "chi";
+      awaiting.stage = "buhua";
       return;
     }
   }
@@ -1293,7 +1336,11 @@ function restartGame(state) {
     player.flowers = [];
     player.discards = [];
     player.ready = false;
+    player.huCount = 0;
+    player.bestRoundGain = 0;
+    player.roundStartScore = 0;
   }
+  state.liuJuCount = 0;
   state.round = 0;
   state.dealerSeat = 0;
   state.result = null;
@@ -1314,9 +1361,17 @@ function restartGame(state) {
 function nextRound(state) {
   if (state.phase !== "roundEnd")
     throw new Error("这一局还没结束");
-  if (state.result && !state.result.liuJu && state.result.winnerSeat !== null) {
-    state.dealerSeat = state.result.winnerSeat;
+  if (isFinalRound(state)) {
+    throw new Error("这一场已经打满了，看本场总结，再来一场重新开");
   }
+  const dealerSeat = state.result && !state.result.liuJu && state.result.winnerSeat !== null ? state.result.winnerSeat : state.dealerSeat;
+  if (dealerSeat !== 0) {
+    state.players = [0, 1, 2, 3].map((offset) => playerAt(state, (dealerSeat + offset) % 4));
+    state.players.forEach((player, seat) => {
+      player.seat = seat;
+    });
+  }
+  state.dealerSeat = 0;
   state.round += 1;
   startRound(state);
 }
@@ -1328,7 +1383,11 @@ function maybeStartNextRound(state) {
     return false;
   if (!state.players.every(isReady))
     return false;
-  nextRound(state);
+  if (isFinalRound(state)) {
+    restartGame(state);
+  } else {
+    nextRound(state);
+  }
   return true;
 }
 function readyForNextRound(state, seat) {
@@ -1337,7 +1396,7 @@ function readyForNextRound(state, seat) {
   const player = playerAt(state, seat);
   if (!isReady(player)) {
     player.ready = true;
-    log(state, `${player.name}已准备`);
+    log(state, isFinalRound(state) ? `${player.name}已准备再来一场` : `${player.name}已准备`);
   }
   maybeStartNextRound(state);
 }
@@ -1413,10 +1472,6 @@ function botChooseDiscard(state, seat) {
 function botClaimDecision(state, option, tile) {
   const player = playerAt(state, option.seat);
   const caishen = state.caishen;
-  const genQuan = state.genQuan;
-  if (genQuan?.alive && genQuan.tile !== null && tile === genQuan.tile) {
-    return { claim: "pass" };
-  }
   if (option.canGang)
     return { claim: "gang" };
   const hand = player.hand.filter((t) => !isFlowerTile(state, t));
@@ -1536,7 +1591,7 @@ function advance(state) {
   }
 }
 
-// build40/src/game.ts
+// workspace/your_files/anji-mahjong-standalone/.src/build51/src/game.ts
 import { writeFileSync, unlinkSync } from "node:fs";
 import { join, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -1660,6 +1715,8 @@ function buildView(state, key) {
     code: state.code,
     phase: state.phase,
     round: state.round,
+    maxRounds: matchRounds(state),
+    liuJuCount: state.liuJuCount ?? 0,
     dealerSeat: state.dealerSeat,
     isHost: state.hostKey === key,
     mySeat,
@@ -1677,6 +1734,8 @@ function buildView(state, key) {
       isHost: p.key !== null && p.key === state.hostKey,
       seat: p.seat,
       score: p.score,
+      huCount: p.huCount ?? 0,
+      bestRoundGain: p.bestRoundGain ?? 0,
       hand: revealHands || p.key === key ? p.hand : null,
       handCount: p.hand.length,
       melds: p.melds.map((meld) => meld.type === "angang" && !revealHands && p.key !== key ? { ...meld, tiles: meld.tiles.map(() => "?") } : meld),
@@ -1767,7 +1826,8 @@ function dispatch(store, profiles, key, action, args) {
         const code = String(1e5 + Math.floor(Math.random() * 900000));
         if (store.has(code))
           continue;
-        store.set(code, newRoom(code, key, name, profiles.get(key) ?? null));
+        const maxRounds = args.maxRounds === 16 || args.maxRounds === null ? args.maxRounds : 8;
+        store.set(code, newRoom(code, key, name, profiles.get(key) ?? null, maxRounds));
         return { code };
       }
       throw new Error("房间号生成失败，再试一次");
@@ -1801,7 +1861,7 @@ function dispatch(store, profiles, key, action, args) {
       for (const [code, state] of [...store.entries()].reverse()) {
         if (!state.players.some((p) => p.key === key))
           continue;
-        rooms.push({ code, phase: state.phase, players: state.players.map((p) => p.name), round: state.round });
+        rooms.push({ code, phase: state.phase, players: state.players.map((p) => p.name), round: state.round, maxRounds: matchRounds(state) });
         if (rooms.length >= 5)
           break;
       }
@@ -1939,7 +1999,7 @@ function dispatch(store, profiles, key, action, args) {
   }
 }
 
-// build40/src/server.ts
+// workspace/your_files/anji-mahjong-standalone/.src/build51/src/server.ts
 var PORT = Number(process.env.PORT || 3000);
 var BASE_DIR2 = dirname2(fileURLToPath2(import.meta.url));
 var PUBLIC_DIR = BASE_DIR2;
