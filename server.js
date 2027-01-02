@@ -1,11 +1,11 @@
-// build39/src/server.ts
+// build40/src/server.ts
 import { createServer } from "node:http";
 import { readFileSync, writeFileSync as writeFileSync2, existsSync } from "node:fs";
 import { join as join2, extname, normalize, dirname as dirname2 } from "node:path";
 import { fileURLToPath as fileURLToPath2 } from "node:url";
 import { createHmac, pbkdf2Sync, randomBytes, randomUUID as randomUUID2, timingSafeEqual } from "node:crypto";
 
-// build39/src/engine.ts
+// build40/src/engine.ts
 var WIND_NAMES = ["东", "南", "西", "北"];
 var WINDS = ["E", "S", "W", "N"];
 var DRAGONS = ["Z", "F", "B"];
@@ -1532,7 +1532,7 @@ function advance(state) {
   }
 }
 
-// build39/src/game.ts
+// build40/src/game.ts
 import { writeFileSync, unlinkSync } from "node:fs";
 import { join, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -1935,7 +1935,7 @@ function dispatch(store, profiles, key, action, args) {
   }
 }
 
-// build39/src/server.ts
+// build40/src/server.ts
 var PORT = Number(process.env.PORT || 3000);
 var BASE_DIR2 = dirname2(fileURLToPath2(import.meta.url));
 var PUBLIC_DIR = BASE_DIR2;
