@@ -1,11 +1,11 @@
-// server.ts
+// workspace/your_files/anji-mahjong-standalone/.src/build36/src/server.ts
 import { createServer } from "node:http";
 import { readFileSync, writeFileSync as writeFileSync2, existsSync } from "node:fs";
 import { join as join2, extname, normalize, dirname as dirname2 } from "node:path";
 import { fileURLToPath as fileURLToPath2 } from "node:url";
 import { createHmac, pbkdf2Sync, randomBytes, randomUUID as randomUUID2, timingSafeEqual } from "node:crypto";
 
-// engine.ts
+// workspace/your_files/anji-mahjong-standalone/.src/build36/src/engine.ts
 var WIND_NAMES = ["东", "南", "西", "北"];
 var WINDS = ["E", "S", "W", "N"];
 var DRAGONS = ["Z", "F", "B"];
@@ -58,9 +58,10 @@ var SORT_ORDER = (tile) => {
 };
 function sortHand(hand, caishen) {
   return [...hand].sort((a, b) => {
-    const aCai = caishen != null && a === caishen ? 1 : 0;
-    const bCai = caishen != null && b === caishen ? 1 : 0;
-    if (aCai !== bCai) return aCai - bCai;
+    const aCai = caishen != null && a === caishen ? 0 : 1;
+    const bCai = caishen != null && b === caishen ? 0 : 1;
+    if (aCai !== bCai)
+      return aCai - bCai;
     return SORT_ORDER(a) - SORT_ORDER(b);
   });
 }
@@ -268,6 +269,20 @@ function isSevenPairs(hand, caishen) {
     return false;
   return pairs + singles + (wilds - singles) / 2 === 7;
 }
+function isQingQiDui(hand, caishen) {
+  if (hand.length !== 14)
+    return false;
+  const { counts, wilds } = splitWilds(hand, caishen);
+  if (wilds !== 0 && wilds !== 2)
+    return false;
+  let pairs = 0;
+  for (const count of counts.values()) {
+    if (count % 2 === 1)
+      return false;
+    pairs += count / 2;
+  }
+  return pairs + wilds / 2 === 7;
+}
 function isShisanLan(hand, caishen) {
   if (hand.length !== 14 || !hand.includes(caishen))
     return false;
@@ -448,8 +463,8 @@ function computeScore(state, seat, fromGang, drawnTile) {
   const baotou = isBaotouHand(hand, meldCount, caishen, state.flowerType, drawnTile);
   const typeLines = [];
   if (!siCaiUnformed) {
-    if (meldCount === 0 && isSevenPairs(hand, caishen) && !hand.includes(caishen)) {
-      typeLines.push({ label: "清七对", points: 10 });
+    if (meldCount === 0 && isQingQiDui(hand, caishen)) {
+      typeLines.push({ label: "清七对", points: 20 });
     }
     if (isQingYiSe(hand, player.melds, caishen)) {
       typeLines.push({ label: "清一色", points: 20 });
@@ -476,14 +491,13 @@ function computeScore(state, seat, fromGang, drawnTile) {
     lines.push({ label: `花 ×${player.flowers.length}`, points: player.flowers.length });
   }
   if (fromGang && !siCaiUnformed) {
-    lines.push(baotou ? { label: "杠爆", points: 5 } : wilds === 0 ? { label: "清杠开", points: 5 } : { label: "杠开", points: 3 });
+    lines.push(wilds === 0 ? { label: "清杠开", points: 5 } : baotou ? { label: "杠爆", points: 5 } : { label: "杠开", points: 3 });
   }
   const jieHu = state.piao !== null && state.piao.seat !== seat;
   const perPayer = lines.reduce((sum, line) => sum + line.points, 0);
   return { breakdown: lines, perPayer, jieHu };
 }
 function startRound(state) {
-  state.readyKeys = [];
   state.phase = "playing";
   state.result = null;
   state.piao = null;
@@ -507,6 +521,7 @@ function startRound(state) {
     player.discards = [];
     player.openingDone = false;
     player.siCaiShen = false;
+    player.ready = false;
   }
   for (let seat = 0;seat < 4; seat++) {
     const count = seat === state.dealerSeat ? 14 : 13;
@@ -539,15 +554,18 @@ function startRound(state) {
     kind: "discard",
     seat: state.dealerSeat,
     drawnTile: null,
-    fromGang: opening.replaced
+    fromGang: opening.replaced,
+    openingDrawnTile: opening.lastReplacement
   };
 }
 function processOpening(state, seat) {
   const player = playerAt(state, seat);
-  if (player.openingDone !== false)
-    return { ok: true, replaced: false };
+  if (player.openingDone !== false) {
+    return { ok: true, replaced: false, lastReplacement: null };
+  }
   const record = (state.opening ?? []).find((r) => r.seat === seat);
   let replaced = false;
+  let lastReplacement = null;
   const allFlowers = [];
   for (;; ) {
     const flowers = player.hand.filter((t) => isFlowerTile(state, t));
@@ -563,10 +581,11 @@ function processOpening(state, seat) {
         record?.batches.push({ flowers, replacements });
         logBuhua(state, seat, allFlowers);
         endLiuJu(state);
-        return { ok: false, replaced };
+        return { ok: false, replaced, lastReplacement };
       }
       const replacement = state.wall.pop();
       replacements.push(replacement);
+      lastReplacement = replacement;
       player.hand.push(replacement);
     }
     record?.batches.push({ flowers, replacements });
@@ -578,7 +597,7 @@ function processOpening(state, seat) {
   player.openingDone = true;
   if (record)
     record.done = true;
-  return { ok: true, replaced };
+  return { ok: true, replaced, lastReplacement };
 }
 function logBuhua(state, seat, flowers) {
   const player = playerAt(state, seat);
@@ -591,9 +610,14 @@ function logBuhua(state, seat, flowers) {
     text: `${shortName(player.name)}补花`
   });
 }
+function resetReadyForSettlement(state) {
+  for (const player of state.players) {
+    player.ready = player.isBot || player.auto;
+  }
+}
 function endLiuJu(state) {
   state.phase = "roundEnd";
-  state.readyKeys = [];
+  resetReadyForSettlement(state);
   state.awaiting = null;
   state.result = {
     liuJu: true,
@@ -601,7 +625,8 @@ function endLiuJu(state) {
     jieHu: false,
     breakdown: [],
     perPayer: 0,
-    winningHand: []
+    winningHand: [],
+    winningTile: null
   };
   log(state, "牌摸完了，流局，庄家不变", {
     kind: "liuju",
@@ -618,8 +643,9 @@ function doHu(state, seat, fromGang, drawnTile) {
     else
       playerAt(state, s).score -= perPayer;
   }
+  const winningTile = drawnTile ?? (state.awaiting?.kind === "discard" ? state.awaiting.openingDrawnTile ?? null : null);
   state.phase = "roundEnd";
-  state.readyKeys = [];
+  resetReadyForSettlement(state);
   state.awaiting = null;
   state.result = {
     liuJu: false,
@@ -627,10 +653,11 @@ function doHu(state, seat, fromGang, drawnTile) {
     jieHu,
     breakdown,
     perPayer,
-    winningHand: sortHand(player.hand, state.caishen)
+    winningHand: sortHand(player.hand, state.caishen),
+    winningTile
   };
   const detail = breakdown.map((l) => `${l.label} ${l.points}`).join(" + ");
-  log(state, `${player.name}${jieHu ? "截胡" : "自摸胡牌"}！${detail}，每家给 ${perPayer} 分`, {
+  log(state, `${player.name}${jieHu ? "截胡" : "自摸胡牌"}！${winningTile ? `胡张${tileName(winningTile)}，` : ""}${detail}，每家给 ${perPayer} 分`, {
     kind: "hu",
     seat,
     action: jieHu ? "jiehu" : "zimohu",
@@ -704,6 +731,9 @@ function doFlowerGang(state, seat) {
   player.flowers.push(awaiting.tile);
   logFlower(state, seat, awaiting.tile, "flowerGang");
   drawTileFor(state, seat, true, true, awaiting.chiForbiddenTile ?? null, awaiting.chiWasLastMeld ?? false);
+}
+function openingPending(state, seat) {
+  return playerAt(state, seat).openingDone === false;
 }
 function claimOptionsFor(state, discardSeat, tile) {
   if (tile === state.caishen)
@@ -892,27 +922,39 @@ function doDiscard(state, seat, tile) {
     text: `${shortName(player.name)}打出${tileName(tile)}`
   });
   trackGenQuan(state, seat, tile);
-  let options = state.piao && state.piao.seat === seat ? [] : claimOptionsFor(state, seat, tile);
+  const options = state.piao && state.piao.seat === seat ? [] : claimOptionsFor(state, seat, tile);
   if (options.length === 0) {
     drawFor(state, (seat + 1) % 4, false);
     return;
   }
-  const claimants = options.map((option) => option.seat).sort((a, b) => (a - seat + 4) % 4 - (b - seat + 4) % 4);
-  for (const claimantSeat of claimants) {
-    if (!processOpening(state, claimantSeat).ok)
+  const pengOption = options.find((o) => o.canPeng || o.canGang);
+  const chiOption = options.find((o) => o.chiCombos.length > 0);
+  if (chiOption && !pengOption && openingPending(state, chiOption.seat)) {
+    if (!processOpening(state, chiOption.seat).ok)
       return;
-  }
-  options = claimOptionsFor(state, seat, tile);
-  if (options.length === 0) {
-    drawFor(state, (seat + 1) % 4, false);
+    const refreshed = claimOptionsFor(state, seat, tile);
+    if (refreshed.length === 0) {
+      drawFor(state, (seat + 1) % 4, false);
+      return;
+    }
+    state.awaiting = {
+      kind: "claim",
+      discardSeat: seat,
+      tile,
+      options: refreshed,
+      responses: {},
+      stage: "chi"
+    };
     return;
   }
+  const staged = chiOption !== undefined && pengOption !== undefined && openingPending(state, chiOption.seat);
   state.awaiting = {
     kind: "claim",
     discardSeat: seat,
     tile,
     options,
-    responses: {}
+    responses: {},
+    ...staged ? { stage: "peng" } : {}
   };
 }
 function applyClaim(state, discardSeat, tile, seat, response) {
@@ -1011,18 +1053,46 @@ function applyClaim(state, discardSeat, tile, seat, response) {
 function resolveClaims(state) {
   const awaiting = state.awaiting;
   if (!awaiting || awaiting.kind !== "claim")
-    return;
+    return false;
   const { discardSeat, tile, options, responses } = awaiting;
+  if (awaiting.stage === "peng") {
+    const pengOption = options.find((o) => o.canPeng || o.canGang);
+    if (!pengOption)
+      return false;
+    const response = responses[String(pengOption.seat)];
+    if (!response)
+      return false;
+    if (response.claim === "peng" || response.claim === "gang") {
+      applyClaim(state, discardSeat, tile, pengOption.seat, response);
+      return true;
+    }
+    const chiOption = options.find((o) => o.chiCombos.length > 0 && o.seat !== pengOption.seat);
+    if (!chiOption) {
+      drawFor(state, (discardSeat + 1) % 4, false);
+      return true;
+    }
+    if (!processOpening(state, chiOption.seat).ok)
+      return true;
+    const refreshed = claimOptionsFor(state, discardSeat, tile).find((o) => o.seat === chiOption.seat);
+    if (!refreshed) {
+      drawFor(state, (discardSeat + 1) % 4, false);
+      return true;
+    }
+    awaiting.options = [refreshed];
+    awaiting.responses = {};
+    awaiting.stage = "chi";
+    return true;
+  }
+  if (!options.every((o) => responses[String(o.seat)]))
+    return false;
   const chosen = (claim) => options.find((o) => responses[String(o.seat)]?.claim === claim);
-  const gang = chosen("gang");
-  const peng = chosen("peng");
-  const chi = chosen("chi");
-  const winner = gang ?? peng ?? chi;
+  const winner = chosen("gang") ?? chosen("peng") ?? chosen("chi");
   if (winner) {
     applyClaim(state, discardSeat, tile, winner.seat, responses[String(winner.seat)]);
   } else {
     drawFor(state, (discardSeat + 1) % 4, false);
   }
+  return true;
 }
 function respondClaim(state, seat, response) {
   const awaiting = state.awaiting;
@@ -1031,6 +1101,29 @@ function respondClaim(state, seat, response) {
   const option = awaiting.options.find((o) => o.seat === seat);
   if (!option)
     throw new Error("这张牌你不能吃碰杠");
+  if (awaiting.stage === "peng") {
+    const pengOption = awaiting.options.find((o) => o.canPeng || o.canGang);
+    if (!pengOption || pengOption.seat !== seat) {
+      throw new Error("现在还不能拿这张牌");
+    }
+    if (response.claim === "chi") {
+      const combo = option.chiCombos.find(([a, b]) => response.chiTiles && (a === response.chiTiles[0] && b === response.chiTiles[1] || a === response.chiTiles[1] && b === response.chiTiles[0]));
+      if (!combo)
+        throw new Error("不能这样吃");
+      if (!processOpening(state, seat).ok)
+        return;
+      const refreshed = claimOptionsFor(state, awaiting.discardSeat, awaiting.tile).find((o) => o.seat === seat);
+      const chiCombos = refreshed?.chiCombos ?? [];
+      if (chiCombos.length === 0) {
+        drawFor(state, (awaiting.discardSeat + 1) % 4, false);
+        return;
+      }
+      awaiting.options = [{ seat, canPeng: false, canGang: false, chiCombos }];
+      awaiting.responses = {};
+      awaiting.stage = "chi";
+      return;
+    }
+  }
   if (response.claim === "peng" && !option.canPeng)
     throw new Error("不能碰这张牌");
   if (response.claim === "gang" && !option.canGang)
@@ -1195,6 +1288,7 @@ function restartGame(state) {
     player.melds = [];
     player.flowers = [];
     player.discards = [];
+    player.ready = false;
   }
   state.round = 0;
   state.dealerSeat = 0;
@@ -1221,6 +1315,27 @@ function nextRound(state) {
   }
   state.round += 1;
   startRound(state);
+}
+function isReady(player) {
+  return player.isBot || player.auto || player.ready === true;
+}
+function maybeStartNextRound(state) {
+  if (state.phase !== "roundEnd")
+    return false;
+  if (!state.players.every(isReady))
+    return false;
+  nextRound(state);
+  return true;
+}
+function readyForNextRound(state, seat) {
+  if (state.phase !== "roundEnd")
+    throw new Error("这一局还没结束");
+  const player = playerAt(state, seat);
+  if (!isReady(player)) {
+    player.ready = true;
+    log(state, `${player.name}已准备`);
+  }
+  maybeStartNextRound(state);
 }
 function tileUsefulness(hand, tile, caishen) {
   if (tile === caishen)
@@ -1398,26 +1513,26 @@ function advance(state) {
       continue;
     }
     let filledBot = false;
+    const pengOption = awaiting.stage === "peng" ? awaiting.options.find((o) => o.canPeng || o.canGang) : undefined;
     for (const option of awaiting.options) {
       if (awaiting.responses[String(option.seat)])
         continue;
+      if (pengOption && option.seat !== pengOption.seat)
+        continue;
       const player = playerAt(state, option.seat);
       if (isBotControlled(player)) {
-        awaiting.responses[String(option.seat)] = botClaimDecision(state, option, awaiting.tile);
+        respondClaim(state, option.seat, botClaimDecision(state, option, awaiting.tile));
         filledBot = true;
+        break;
       }
     }
-    const allResponded = awaiting.options.every((o) => awaiting.responses[String(o.seat)]);
-    if (allResponded) {
-      resolveClaims(state);
+    if (filledBot || resolveClaims(state))
       continue;
-    }
-    if (!filledBot)
-      return;
+    return;
   }
 }
 
-// game.ts
+// workspace/your_files/anji-mahjong-standalone/.src/build36/src/game.ts
 import { writeFileSync, unlinkSync } from "node:fs";
 import { join, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -1490,7 +1605,9 @@ function buildView(state, key) {
   let myClaim = null;
   if (awaiting?.kind === "claim") {
     const mine = awaiting.options.find((o) => o.seat === mySeat);
-    if (mine && mySeat !== null && !awaiting.responses[String(mySeat)]) {
+    const pengOption = awaiting.options.find((o) => o.canPeng || o.canGang);
+    const myTurnToDecide = awaiting.stage !== "peng" || pengOption?.seat === mySeat;
+    if (mine && mySeat !== null && myTurnToDecide && !awaiting.responses[String(mySeat)]) {
       myClaim = {
         canPeng: mine.canPeng,
         canGang: mine.canGang,
@@ -1517,7 +1634,11 @@ function buildView(state, key) {
       const see = (tile) => visible.set(tile, (visible.get(tile) ?? 0) + 1);
       me.hand.forEach(see);
       for (const p of state.players) {
-        p.melds.forEach((meld) => meld.tiles.forEach(see));
+        p.melds.forEach((meld) => {
+          if (meld.type === "angang" && p.key !== key)
+            return;
+          meld.tiles.forEach(see);
+        });
         p.flowers.forEach(see);
       }
       (state.discardHistory ?? []).filter((record) => record.claimedBy === null).forEach((record) => see(record.tile));
@@ -1547,6 +1668,7 @@ function buildView(state, key) {
       avatarUrl: avatarUrls[i] ?? null,
       isBot: p.isBot,
       auto: p.auto,
+      ready: state.phase === "roundEnd" ? isReady(p) : false,
       isMe: p.key === key,
       isHost: p.key !== null && p.key === state.hostKey,
       seat: p.seat,
@@ -1556,7 +1678,6 @@ function buildView(state, key) {
       melds: p.melds.map((meld) => meld.type === "angang" && !revealHands && p.key !== key ? { ...meld, tiles: meld.tiles.map(() => "?") } : meld),
       flowers: p.flowers,
       discards: p.discards,
-      ready: p.isBot || p.auto || (state.readyKeys ?? []).includes(p.key),
       dice: p.dice,
       rollSeq: p.rollSeq ?? null
     })),
@@ -1581,7 +1702,7 @@ function buildView(state, key) {
       circles: state.genQuan.circles
     } : null,
     lastDiscard: state.lastDiscard,
-    result: state.result,
+    result: state.result ? { ...state.result, winningTile: state.result.winningTile ?? null } : null,
     log: state.log.slice(-10),
     events: (state.events ?? []).slice(-160).map((event) => ({
       seq: event.seq,
@@ -1766,19 +1887,10 @@ function dispatch(store, profiles, key, action, args) {
       return ok;
     case "nextRound":
       mutate(store, cleanCode(args.code), (state) => {
-        requirePlayer(state, key);
-        if (state.phase !== "roundEnd")
-          throw new Error("这一局还没结束");
-        state.readyKeys = state.readyKeys ?? [];
-        if (!state.readyKeys.includes(key))
-          state.readyKeys.push(key);
-        const humans = state.players.filter((p) => !p.isBot && !p.auto && p.key);
-        if (humans.every((p) => state.readyKeys.includes(p.key))) {
-          state.readyKeys = [];
-          nextRound(state);
-        } else {
-          log(state, "已准备，等其他人准备好开下一局");
-        }
+        const player = requirePlayer(state, key);
+        if (player.seat === null)
+          throw new Error("还没定座位");
+        readyForNextRound(state, player.seat);
       });
       return ok;
     case "restartGame":
@@ -1797,6 +1909,7 @@ function dispatch(store, profiles, key, action, args) {
           throw new Error("只能托管自己，房主可以托管别人");
         target.auto = !!args.auto;
         state.log.push(args.auto ? `${target.name} 开了托管` : `${target.name} 取消托管`);
+        maybeStartNextRound(state);
       });
       return ok;
     case "leaveRoom":
@@ -1813,6 +1926,7 @@ function dispatch(store, profiles, key, action, args) {
         } else {
           player.auto = true;
           state.log.push(`${player.name} 暂时离开，电脑托管`);
+          maybeStartNextRound(state);
         }
       });
       return ok;
@@ -1821,7 +1935,7 @@ function dispatch(store, profiles, key, action, args) {
   }
 }
 
-// server.ts
+// workspace/your_files/anji-mahjong-standalone/.src/build36/src/server.ts
 var PORT = Number(process.env.PORT || 3000);
 var BASE_DIR2 = dirname2(fileURLToPath2(import.meta.url));
 var PUBLIC_DIR = BASE_DIR2;
