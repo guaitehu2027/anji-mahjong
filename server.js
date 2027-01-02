@@ -1,11 +1,11 @@
-// workspace/your_files/anji-mahjong-standalone/.src/build53/src/server.ts
+// build55/src/server.ts
 import { createServer } from "node:http";
 import { readFileSync, writeFileSync as writeFileSync2, existsSync } from "node:fs";
 import { join as join2, extname, normalize, dirname as dirname2 } from "node:path";
 import { fileURLToPath as fileURLToPath2 } from "node:url";
-import { createHmac, pbkdf2Sync, randomBytes, randomUUID as randomUUID2, timingSafeEqual } from "node:crypto";
+import { createHash as createHash2, createHmac, pbkdf2Sync, randomBytes, randomUUID as randomUUID2, timingSafeEqual } from "node:crypto";
 
-// workspace/your_files/anji-mahjong-standalone/.src/build53/src/engine.ts
+// build55/src/engine.ts
 function matchRounds(state) {
   return state.maxRounds === 8 || state.maxRounds === 16 ? state.maxRounds : null;
 }
@@ -448,6 +448,36 @@ function waitingTiles(hand, melds, caishen, flowerType, siCaiShen = false) {
   if (hand.length !== 13 - 3 * melds.length)
     return [];
   return PLAYABLE_TYPES.filter((t) => t !== flowerType && canHuNow([...hand, t], melds, caishen, flowerType, t, false, siCaiShen));
+}
+function tenpaiInfo(waitingHand, melds, caishen, flowerType, siCaiShen = false) {
+  const waits = waitingTiles(waitingHand, melds, caishen, flowerType, siCaiShen);
+  return {
+    waits,
+    baotou: waits.length > 0 && isBaotou(waitingHand, melds.length, caishen, flowerType)
+  };
+}
+function tenpaiAfterDiscard(hand, melds, caishen, flowerType, siCaiShen = false, forbidden = null) {
+  if (hand.length !== 14 - 3 * melds.length) {
+    return { waits: [], baotou: false };
+  }
+  const waitSet = new Set;
+  let baotou = false;
+  for (const tile of new Set(hand)) {
+    if (tile === forbidden)
+      continue;
+    const rest = [...hand];
+    rest.splice(rest.indexOf(tile), 1);
+    const info = tenpaiInfo(rest, melds, caishen, flowerType, siCaiShen);
+    if (info.waits.length === 0)
+      continue;
+    info.waits.forEach((wait) => waitSet.add(wait));
+    if (info.baotou)
+      baotou = true;
+  }
+  return {
+    waits: PLAYABLE_TYPES.filter((t) => waitSet.has(t)),
+    baotou
+  };
 }
 function computeScore(state, seat, fromGang, drawnTile) {
   const player = playerAt(state, seat);
@@ -1591,7 +1621,7 @@ function advance(state) {
   }
 }
 
-// workspace/your_files/anji-mahjong-standalone/.src/build53/src/game.ts
+// build55/src/game.ts
 import { writeFileSync, unlinkSync } from "node:fs";
 import { join, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -1686,9 +1716,10 @@ function buildView(state, key) {
       waitingHand = [...me.hand];
       waitingHand.splice(waitingHand.indexOf(awaiting.drawnTile), 1);
     }
-    const waits = waitingHand ? waitingTiles(waitingHand, me.melds, state.caishen, state.flowerType, me.siCaiShen === true) : [];
-    if (waitingHand && waits.length > 0) {
-      myBaotou = isBaotou(waitingHand, me.melds.length, state.caishen, state.flowerType);
+    const tenpai = waitingHand ? tenpaiInfo(waitingHand, me.melds, state.caishen, state.flowerType, me.siCaiShen === true) : awaiting?.kind === "discard" && awaiting.seat === mySeat && mySeat !== null ? tenpaiAfterDiscard(me.hand, me.melds, state.caishen, state.flowerType, me.siCaiShen === true, chiDiscardForbidden(state, mySeat)) : { waits: [], baotou: false };
+    const waits = tenpai.waits;
+    if (waits.length > 0) {
+      myBaotou = tenpai.baotou;
       const visible = new Map;
       const see = (tile) => visible.set(tile, (visible.get(tile) ?? 0) + 1);
       me.hand.forEach(see);
@@ -1839,6 +1870,7 @@ function dispatch(store, profiles, key, action, args) {
         const existing = myPlayer(state, key);
         if (existing) {
           existing.avatarKey = profiles.get(key) ?? null;
+          existing.name = name;
           return;
         }
         if (state.phase !== "lobby")
@@ -1874,7 +1906,7 @@ function dispatch(store, profiles, key, action, args) {
       const oldKey = profiles.get(key) ?? null;
       profiles.set(key, avatarKey);
       applyAvatarToRooms(store, key, avatarKey);
-      if (oldKey && oldKey !== avatarKey)
+      if (oldKey && oldKey !== avatarKey && ![...profiles.values()].includes(oldKey))
         deleteAvatarImage(oldKey);
       return { avatarUrl: avatarUrlFor(avatarKey) };
     }
@@ -1882,7 +1914,7 @@ function dispatch(store, profiles, key, action, args) {
       const oldKey = profiles.get(key) ?? null;
       profiles.set(key, null);
       applyAvatarToRooms(store, key, null);
-      if (oldKey)
+      if (oldKey && ![...profiles.values()].includes(oldKey))
         deleteAvatarImage(oldKey);
       return ok;
     }
@@ -1924,8 +1956,8 @@ function dispatch(store, profiles, key, action, args) {
           rollDice(state, requirePlayer(state, key));
       });
       return ok;
-    case "act":
-      mutate(store, cleanCode(args.code), (state) => {
+    case "act": {
+      const state = mutate(store, cleanCode(args.code), (state) => {
         const player = requirePlayer(state, key);
         if (player.seat === null)
           throw new Error("还没定座位");
@@ -1948,7 +1980,8 @@ function dispatch(store, profiles, key, action, args) {
           respondClaim(state, seat, { claim: args.claim, chiTiles: args.chiTiles });
         }
       });
-      return ok;
+      return { ok: true, view: buildView(state, key) };
+    }
     case "nextRound":
       mutate(store, cleanCode(args.code), (state) => {
         const player = requirePlayer(state, key);
@@ -1999,7 +2032,7 @@ function dispatch(store, profiles, key, action, args) {
   }
 }
 
-// workspace/your_files/anji-mahjong-standalone/.src/build53/src/server.ts
+// build55/src/server.ts
 var PORT = Number(process.env.PORT || 3000);
 var BASE_DIR2 = dirname2(fileURLToPath2(import.meta.url));
 var PUBLIC_DIR = BASE_DIR2;
@@ -2221,6 +2254,318 @@ var gateFail = (message) => ({ ok: false, token: null, message });
 function typedPassword(v) {
   return typeof v === "string" && v.length >= 1 && v.length <= 64 ? v : null;
 }
+var ACCOUNTS_FILE = join2(BASE_DIR2, "accounts.json");
+var ACCOUNT_KEY_PREFIX = "account:";
+var ACCOUNT_SESSION_MS = 180 * 24 * 60 * 60 * 1000;
+var ACCOUNT_MAX_FAILURES = 10;
+var ACCOUNT_LOCK_MS = 2 * 60 * 1000;
+var accounts = new Map;
+var accountSessions = new Map;
+try {
+  if (existsSync(ACCOUNTS_FILE)) {
+    const raw = JSON.parse(readFileSync(ACCOUNTS_FILE, "utf8"));
+    for (const [k, v] of Object.entries(raw?.accounts ?? {})) {
+      if (v && typeof v.username === "string" && typeof v.salt === "string" && typeof v.passwordHash === "string") {
+        accounts.set(k, {
+          username: v.username,
+          salt: v.salt,
+          passwordHash: v.passwordHash,
+          iterations: Number(v.iterations) || INITIAL_GATE.iterations,
+          failedAttempts: Number(v.failedAttempts) || 0,
+          lockedUntil: typeof v.lockedUntil === "number" ? v.lockedUntil : null,
+          lastLoginAt: typeof v.lastLoginAt === "number" ? v.lastLoginAt : null
+        });
+      }
+    }
+    for (const [k, v] of Object.entries(raw?.sessions ?? {})) {
+      if (v && typeof v.usernameLower === "string" && typeof v.expiresAt === "number" && v.expiresAt > Date.now() && accounts.has(v.usernameLower)) {
+        accountSessions.set(k, {
+          usernameLower: v.usernameLower,
+          expiresAt: v.expiresAt
+        });
+      }
+    }
+    console.log(`已恢复 ${accounts.size} 个账号`);
+  }
+} catch (e) {
+  console.error("恢复账号数据失败，从空开始", e);
+}
+function saveAccounts() {
+  try {
+    writeFileSync2(ACCOUNTS_FILE, JSON.stringify({
+      accounts: Object.fromEntries(accounts),
+      sessions: Object.fromEntries(accountSessions)
+    }));
+  } catch (e) {
+    console.error("保存账号数据失败", e);
+  }
+}
+function accountKeyOf(usernameLower) {
+  return `${ACCOUNT_KEY_PREFIX}${usernameLower}`;
+}
+function sha256Hex(text) {
+  return createHash2("sha256").update(text).digest("hex");
+}
+function createAccountSession(usernameLower) {
+  const token = randomBytes(32).toString("hex");
+  const now = Date.now();
+  for (const [hash, session] of accountSessions) {
+    if (session.expiresAt <= now)
+      accountSessions.delete(hash);
+  }
+  accountSessions.set(sha256Hex(token), {
+    usernameLower,
+    expiresAt: now + ACCOUNT_SESSION_MS
+  });
+  saveAccounts();
+  return token;
+}
+function revokeAccountSession(token) {
+  if (typeof token !== "string" || !token)
+    return;
+  if (accountSessions.delete(sha256Hex(token)))
+    saveAccounts();
+}
+function resolveAccountKey(token, guestKey) {
+  if (!token)
+    return guestKey;
+  if (typeof token !== "string" || token.length > 128) {
+    throw new Error("登录已过期，请重新登录");
+  }
+  const hash = sha256Hex(token);
+  const session = accountSessions.get(hash);
+  if (!session || session.expiresAt <= Date.now() || !accounts.has(session.usernameLower)) {
+    if (session) {
+      accountSessions.delete(hash);
+      saveAccounts();
+    }
+    throw new Error("登录已过期，请重新登录");
+  }
+  return accountKeyOf(session.usernameLower);
+}
+function accountFailure(message) {
+  return {
+    ok: false,
+    message,
+    token: null,
+    username: null,
+    nickname: null,
+    avatarUrl: null,
+    gamesPlayed: 0
+  };
+}
+function accountInfo(usernameLower) {
+  const account = accounts.get(usernameLower);
+  if (!account)
+    return null;
+  const key = accountKeyOf(usernameLower);
+  const rec = playerRegistry.get(key);
+  return {
+    username: account.username,
+    nickname: rec?.name || account.username,
+    avatarUrl: registryAvatarUrl(profiles.get(key) ?? rec?.avatarKey ?? null),
+    gamesPlayed: rec?.games || 0
+  };
+}
+function accountSuccess(usernameLower, token) {
+  const info = accountInfo(usernameLower);
+  return {
+    ok: true,
+    message: null,
+    token,
+    username: info?.username ?? usernameLower,
+    nickname: info?.nickname ?? usernameLower,
+    avatarUrl: info?.avatarUrl ?? null,
+    gamesPlayed: info?.gamesPlayed ?? 0
+  };
+}
+function cleanUsername(v) {
+  const s = typeof v === "string" ? v.trim() : "";
+  return /^[A-Za-z0-9]{3,16}$/.test(s) ? s : null;
+}
+function cleanNickname(v) {
+  const s = String(v ?? "").trim();
+  if (!s)
+    throw new Error("先填个昵称");
+  if (s.length > 12)
+    throw new Error("昵称太长了");
+  return s;
+}
+function registerAccount(guestKey, args) {
+  const username = cleanUsername(args?.username);
+  if (!username)
+    return accountFailure("账号用 3–16 位字母或数字");
+  const password = args?.password;
+  if (typeof password !== "string" || password.length < 6) {
+    return accountFailure("密码至少 6 位");
+  }
+  if (password.length > 64) {
+    return accountFailure("密码太长了，最多 64 位");
+  }
+  let nickname;
+  try {
+    nickname = cleanNickname(args?.nickname);
+  } catch (e) {
+    return accountFailure(e.message);
+  }
+  const usernameLower = username.toLowerCase();
+  if (accounts.has(usernameLower)) {
+    return accountFailure("这个账号已经有人用了，换一个账号名");
+  }
+  let currentKey = guestKey;
+  if (args?.replaceToken) {
+    try {
+      currentKey = resolveAccountKey(args.replaceToken, guestKey);
+    } catch {
+      currentKey = guestKey;
+    }
+  }
+  const currentRec = playerRegistry.get(currentKey);
+  const carryAvatarKey = profiles.get(currentKey) ?? currentRec?.avatarKey ?? null;
+  const fromGuest = !currentKey.startsWith(ACCOUNT_KEY_PREFIX);
+  const carryGames = fromGuest ? currentRec?.games || 0 : 0;
+  const carryLast = fromGuest ? currentRec?.lastSeen || 0 : 0;
+  const salt = randomBytes(16).toString("hex");
+  accounts.set(usernameLower, {
+    username,
+    salt,
+    passwordHash: hashGatePassword(password, salt, INITIAL_GATE.iterations),
+    iterations: INITIAL_GATE.iterations,
+    failedAttempts: 0,
+    lockedUntil: null,
+    lastLoginAt: Date.now()
+  });
+  const key = accountKeyOf(usernameLower);
+  profiles.set(key, carryAvatarKey);
+  playerRegistry.set(key, {
+    name: nickname,
+    avatarKey: carryAvatarKey,
+    firstSeen: Date.now(),
+    lastSeen: carryLast,
+    games: carryGames
+  });
+  if (fromGuest && currentRec && carryGames > 0) {
+    currentRec.games = 0;
+    currentRec.lastSeen = 0;
+  }
+  if (fromGuest) {
+    for (const state of store.values()) {
+      if (state.players.some((p) => p.key === key))
+        continue;
+      const seat = state.players.find((p) => p.key === currentKey);
+      if (!seat)
+        continue;
+      seat.key = key;
+      if (state.hostKey === currentKey)
+        state.hostKey = key;
+    }
+  }
+  revokeAccountSession(args?.replaceToken);
+  const token = createAccountSession(usernameLower);
+  savePlayers();
+  return accountSuccess(usernameLower, token);
+}
+function loginAccount(args) {
+  const username = cleanUsername(args?.username);
+  const password = args?.password;
+  if (!username || typeof password !== "string" || password.length < 1 || password.length > 64) {
+    return accountFailure("账号或密码不对，再想想");
+  }
+  const usernameLower = username.toLowerCase();
+  const account = accounts.get(usernameLower);
+  if (!account) {
+    hashGatePassword(password, "00".repeat(16), INITIAL_GATE.iterations);
+    return accountFailure("账号或密码不对，再想想");
+  }
+  if (account.lockedUntil && account.lockedUntil > Date.now()) {
+    const seconds = Math.ceil((account.lockedUntil - Date.now()) / 1000);
+    return accountFailure(`试错太多次了，等 ${seconds} 秒再试`);
+  }
+  const hash = hashGatePassword(password, account.salt, account.iterations);
+  if (!timingSafeEqualHex(hash, account.passwordHash)) {
+    account.failedAttempts += 1;
+    if (account.failedAttempts >= ACCOUNT_MAX_FAILURES) {
+      account.failedAttempts = 0;
+      account.lockedUntil = Date.now() + ACCOUNT_LOCK_MS;
+      saveAccounts();
+      return accountFailure(`试错太多次了，等 ${ACCOUNT_LOCK_MS / 1000} 秒再试`);
+    }
+    saveAccounts();
+    return accountFailure("账号或密码不对，再想想");
+  }
+  account.failedAttempts = 0;
+  account.lockedUntil = null;
+  account.lastLoginAt = Date.now();
+  revokeAccountSession(args?.replaceToken);
+  const token = createAccountSession(usernameLower);
+  return accountSuccess(usernameLower, token);
+}
+function logoutAccount(guestKey, args) {
+  if (args?.accountToken) {
+    try {
+      const key = resolveAccountKey(args.accountToken, guestKey);
+      if (key !== guestKey) {
+        const rec = playerRegistry.get(key);
+        const avatarKey = profiles.get(key) ?? rec?.avatarKey ?? null;
+        profiles.set(guestKey, avatarKey);
+        const guestRec = playerRegistry.get(guestKey);
+        if (guestRec) {
+          guestRec.name = rec?.name ?? guestRec.name;
+          guestRec.avatarKey = avatarKey;
+        } else {
+          playerRegistry.set(guestKey, {
+            name: rec?.name ?? null,
+            avatarKey,
+            firstSeen: Date.now(),
+            lastSeen: 0,
+            games: 0
+          });
+        }
+        savePlayers();
+      }
+    } catch {}
+    revokeAccountSession(args.accountToken);
+  }
+  return { ok: true };
+}
+function getAccount(guestKey, args) {
+  if (!args?.accountToken)
+    return accountFailure("还没登录");
+  let key;
+  try {
+    key = resolveAccountKey(args.accountToken, guestKey);
+  } catch {
+    return accountFailure("登录已过期，请重新登录");
+  }
+  if (!key.startsWith(ACCOUNT_KEY_PREFIX)) {
+    return accountFailure("登录已过期，请重新登录");
+  }
+  return accountSuccess(key.slice(ACCOUNT_KEY_PREFIX.length), null);
+}
+function updateNickname(guestKey, args) {
+  const key = resolveAccountKey(args?.accountToken, guestKey);
+  const name = cleanNickname(args?.name);
+  const rec = playerRegistry.get(key);
+  if (rec) {
+    rec.name = name;
+    rec.avatarKey = profiles.get(key) ?? rec.avatarKey;
+  } else {
+    playerRegistry.set(key, {
+      name,
+      avatarKey: profiles.get(key) ?? null,
+      firstSeen: Date.now(),
+      lastSeen: 0,
+      games: 0
+    });
+  }
+  savePlayers();
+  for (const state of store.values()) {
+    const player = state.players.find((p) => p.key === key);
+    if (player)
+      player.name = name;
+  }
+  return { ok: true };
+}
 function handleAction(key, action, args) {
   if (action === "checkGate") {
     const token = args?.token;
@@ -2292,8 +2637,9 @@ function handleAction(key, action, args) {
       return fail(adminError);
     if (action === "verifyAdminPassword")
       return { ok: true, message: null };
-    const players = [...playerRegistry.values()].filter((r) => (r.games || 0) > 0).map((r) => ({
+    const players = [...playerRegistry.entries()].filter(([, r]) => (r.games || 0) > 0).map(([key, r]) => ({
       name: r.name || "没留昵称",
+      account: key.startsWith(ACCOUNT_KEY_PREFIX) ? accounts.get(key.slice(ACCOUNT_KEY_PREFIX.length))?.username ?? key.slice(ACCOUNT_KEY_PREFIX.length) : null,
       avatarUrl: registryAvatarUrl(r.avatarKey ?? null),
       gamesPlayed: r.games || 0,
       lastPlayedAt: r.lastSeen || null
@@ -2301,24 +2647,35 @@ function handleAction(key, action, args) {
     return { ok: true, players, message: null };
   }
   requireGate(args?.gateToken);
+  if (action === "registerAccount")
+    return registerAccount(key, args);
+  if (action === "loginAccount")
+    return loginAccount(args);
+  if (action === "logoutAccount")
+    return logoutAccount(key, args);
+  if (action === "getAccount")
+    return getAccount(key, args);
+  if (action === "updateNickname")
+    return updateNickname(key, args);
+  const effectiveKey = resolveAccountKey(args?.accountToken, key);
   const beforeRooms = new Map([...store.entries()].map(([code, s]) => [code, { phase: s.phase, round: s.round }]));
-  const result = dispatch(store, profiles, key, action, args);
+  const result = dispatch(store, profiles, effectiveKey, action, args);
   if (action === "createRoom" || action === "joinRoom") {
-    touchPlayer(key, {
+    touchPlayer(effectiveKey, {
       name: String(args?.name ?? "").trim() || null,
-      avatarKey: profiles.get(key) ?? null
+      avatarKey: profiles.get(effectiveKey) ?? null
     });
   } else if (action === "setAvatar" || action === "clearAvatar") {
-    touchPlayer(key, { avatarKey: profiles.get(key) ?? null });
+    touchPlayer(effectiveKey, { avatarKey: profiles.get(effectiveKey) ?? null });
   } else if (args?.code && store.has(String(args.code).trim())) {
-    const me = store.get(String(args.code).trim()).players.find((p) => p.key === key);
+    const me = store.get(String(args.code).trim()).players.find((p) => p.key === effectiveKey);
     if (me)
-      touchPlayer(key, {
+      touchPlayer(effectiveKey, {
         name: me.name,
-        avatarKey: me.avatarKey ?? profiles.get(key) ?? null
+        avatarKey: me.avatarKey ?? profiles.get(effectiveKey) ?? null
       });
-  } else if ((action === "myRooms" || action === "getMyAvatar") && playerRegistry.has(key)) {
-    touchPlayer(key, {});
+  } else if ((action === "myRooms" || action === "getMyAvatar") && playerRegistry.has(effectiveKey)) {
+    touchPlayer(effectiveKey, {});
   }
   for (const [code, s] of store.entries()) {
     const b = beforeRooms.get(code);
@@ -2391,7 +2748,8 @@ var server = createServer((req, res) => {
           "unlockGate",
           "changeGatePassword",
           "verifyAdminPassword",
-          "listPlayers"
+          "listPlayers",
+          "getAccount"
         ].includes(action))
           scheduleSave();
         res.end(JSON.stringify({ data: result }));
@@ -2409,6 +2767,7 @@ var server = createServer((req, res) => {
     "profiles.json",
     "gate.json",
     "players.json",
+    "accounts.json",
     "server.js",
     "package.json",
     "Dockerfile"
